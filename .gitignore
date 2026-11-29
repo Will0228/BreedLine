@@ -1,0 +1,123 @@
+# =====================================================================
+# Unity プロジェクト用 .gitignore
+#   - Unity が自動生成するもの / 各自の環境に依存するものは管理しない
+#   - Assets / Packages / ProjectSettings と、それに付随する .meta は必ずコミットする
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Unity が自動生成するフォルダ（エディタ起動時に再生成される）
+# ---------------------------------------------------------------------
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# アセットストアツール
+/[Aa]ssets/AssetStoreTools*
+
+# デバッグシンボルの .meta
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+
+# クラッシュレポート
+sysinfo.txt
+
+# ---------------------------------------------------------------------
+# IDE / エディタが生成するファイル（Unity が自動生成する .csproj / .sln を含む）
+# ---------------------------------------------------------------------
+# Visual Studio / Rider / VS Code のソリューション・プロジェクトファイル
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# Visual Studio キャッシュ
+.vs/
+ExportedObj/
+.consulo/
+
+# JetBrains Rider
+.idea/
+*.sln.iml
+
+# Visual Studio Code（共有したい設定がある場合は個別に除外を外す）
+.vscode/
+*.code-workspace
+
+# ---------------------------------------------------------------------
+# ビルド成果物
+# ---------------------------------------------------------------------
+*.apk
+*.aab
+*.unitypackage
+*.app
+*.ipa
+*.exe
+*.dll.mdb
+*_BurstDebugInformation_DoNotShip/
+*_BackUpThisFolder_ButDontShipItWithYourGame/
+
+# Gradle（Android エクスポート時）
+.gradle/
+
+# Crashlytics 生成ファイル
+crashlytics-build.properties
+
+# ---------------------------------------------------------------------
+# Addressables / パッケージ関連の生成物
+# ---------------------------------------------------------------------
+/[Aa]ssets/[Aa]ddressable[Aa]ssets[Dd]ata/*/*.bin*
+/[Aa]ssets/[Ss]treamingAssets/aa.meta
+/[Aa]ssets/[Ss]treamingAssets/aa/*
+
+# TextMesh Pro の一時ファイル等は通常コミット対象のため除外しない
+
+# ---------------------------------------------------------------------
+# OS が生成するファイル
+# ---------------------------------------------------------------------
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# ---------------------------------------------------------------------
+# 個人用・ローカル環境用ファイル
+# ---------------------------------------------------------------------
+# Claude Code の個人設定
+.claude/settings.local.json
+
+# 環境変数・秘密情報
+.env
+.env.*
+*.keystore
+*.jks
+
+# 各自の作業メモ等
+*.log
+*.bak
+*.swp
+*~
