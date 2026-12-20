@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type {
   CellView,
@@ -14,7 +14,22 @@ import type {
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
-const REFRESH_MS = 30_000
+// 一覧を自動で更新する間隔の候補。0 は自動更新しない
+const INTERVALS: { ms: number; label: string }[] = [
+  { ms: 10_000, label: '10秒ごと' },
+  { ms: 30_000, label: '30秒ごと' },
+  { ms: 60_000, label: '1分ごと' },
+  { ms: 5 * 60_000, label: '5分ごと' },
+  { ms: 10 * 60_000, label: '10分ごと' },
+  { ms: 0, label: '自動更新しない' },
+]
+const DEFAULT_REFRESH_MS = 30_000
+// 選んだ間隔は $.store に残し、次のセッションでも使う
+const REFRESH_KEY = 'settings:refreshMs'
+const refreshMs = atom({ plugin: 'worktree-overview', key: 'refreshMs' } as const, DEFAULT_REFRESH_MS)
+const INTERVAL_OPTIONS = INTERVALS.map(i => ({ value: String(i.ms), label: i.label }))
+// 選択欄の幅（文字数）。「自動更新しない」と ▼ が収まる最低限
+const INTERVAL_WIDTH = 17
 // 1 ワークツリーの枠に最低限必要な行数（外枠の線 2 行 + 見出しの枠 3 行 + ボタンの列 4 行）
 const MIN_ROW_HEIGHT = 9
 
@@ -228,6 +243,20 @@ function refresh($: EngineInterface): Promise<void> {
   return inFlight
 }
 
+let refreshTimer: Timer | undefined
+
+// 今のタイマーを止め、新しい間隔でかけ直す。0 なら止めたままにする
+function startRefresh($: EngineInterface, ms: number) {
+  refreshTimer?.cancel()
+  refreshTimer = ms > 0 ? $.clock.every(ms, () => void refresh($)) : undefined
+}
+
+async function chooseInterval($: EngineInterface, ms: number) {
+  await update($, refreshMs, () => ms)
+  startRefresh($, ms)
+  await $.store.set(REFRESH_KEY, ms)
+}
+
 async function load($: EngineInterface) {
   try {
     const listed = await $.process.run(['git', 'worktree', 'list', '--porcelain'])
@@ -424,7 +453,10 @@ export const register: Register = on => {
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
-    $.clock.every(REFRESH_MS, () => void refresh($))
+    const saved = await $.store.get(REFRESH_KEY)
+    const ms = INTERVALS.some(i => i.ms === saved) ? (saved as number) : DEFAULT_REFRESH_MS
+    await update($, refreshMs, () => ms)
+    startRefresh($, ms)
 
     const now = await $.clock.now()
     self = {
@@ -528,7 +560,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Select, Text } = $.ui.resolve(e)
     const now = await read($, overview)
     const selected = await read($, views)
     const results = await read($, actions)
@@ -543,6 +575,7 @@ export const register: Register = on => {
     const table = $.ui.resolve(e)
     const Svg = 'Svg' in table ? table.Svg : undefined
     const clockNow = await $.clock.now()
+    const currentMs = await read($, refreshMs)
 
     // マスの大きさは文字数の固定値で指定しない。VS Code などは文字数をそのまま
     // ピクセルに置き換えないので、固定値だとマスが重なる。
@@ -555,7 +588,17 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" minHeight={bodyRows}>
         <Box gap="sm">
-          <Text dimColor>{now.updatedAt ? `更新 ${now.updatedAt}（30秒ごと）` : '読み込み中…'}</Text>
+          <Text dimColor>{now.updatedAt ? `更新 ${now.updatedAt}` : '読み込み中…'}</Text>
+          {/* VS Code では <select> になり、押すとその真下に一覧の上へ重なる縦のリストが開く。
+              そのままだと行の空きいっぱいに伸びるので、いちばん長い候補が収まる幅に留める */}
+          <Box width={e.surface === 'terminal' ? undefined : INTERVAL_WIDTH} flexShrink={0}>
+            <Select
+              key="interval"
+              options={INTERVAL_OPTIONS}
+              value={String(currentMs)}
+              onSelect={value => void chooseInterval($, Number(value))}
+            />
+          </Box>
           <Button key="refresh" dimColor onPress={() => refresh($).then(() => checkLogs($))}>
             更新
           </Button>

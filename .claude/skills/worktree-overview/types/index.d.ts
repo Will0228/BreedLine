@@ -59,6 +59,8 @@ declare module 'claude-code' {
       claudeLogs: Record<string, number>
       // ターミナルで「指示待ち」を点滅させるための表示・非表示
       blink: boolean
+      // 一覧を自動で更新する間隔（ミリ秒）。0 は自動更新しない
+      refreshMs: number
     }
   }
 }

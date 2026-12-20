@@ -215,3 +215,93 @@ test('人の返事を待っているワークツリーは、フォルダ名の�
   expect(await code.find({ type: 'Svg' })).toBeDefined()
   await code.unmount()
 })
+
+test('更新間隔を選ぶと、その間隔で更新し直して覚えておく', async ($, on) => {
+  const periods: number[] = []
+  on('command.register', () => ({ value: { command: 'worktrees' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.every', (_, e) => {
+    periods.push(e.ms)
+
+    return { value: undefined }
+  })
+  on('clock.now', () => ({ value: 0 }))
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { USERPROFILE: 'C:/Users/me' })
+  // $.store の中身を確かめるため、自前の入れ物で答える
+  const store = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_, e) => {
+    store.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.delete', (_, e) => {
+    store.delete(e.key)
+
+    return { value: undefined }
+  })
+  on('process.run', (_, e) =>
+    e.argv.join(' ').startsWith('git worktree list') ? ok('worktree C:/w/A\nHEAD 1\nbranch refs/heads/main\n') : ok(''),
+  )
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  // 何も選んでいなければ 30 秒ごと
+  expect(periods).toContain(30_000)
+
+  for (const surface of ['terminal', 'vscode'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+
+    // 候補が上から順に並び、今の間隔が選ばれている
+    const picker = await ui.find({ key: 'interval' })
+    expect(picker?.props.options.map((o: { label: string }) => o.label)).toEqual(['10秒ごと', '30秒ごと', '1分ごと', '5分ごと', '10分ごと', '自動更新しない'])
+    expect(picker?.props.value).toBe('30000')
+
+    // 選ぶと、その間隔でタイマーをかけ直して $.store に残す
+    periods.length = 0
+    await ui.select({ key: 'interval', value: '300000' })
+    expect(periods).toContain(300_000)
+    expect(store.get('settings:refreshMs')).toBe(300_000)
+    expect((await ui.find({ key: 'interval' }))?.props.value).toBe('300000')
+
+    // 「自動更新しない」はタイマーをかけない
+    periods.length = 0
+    await ui.select({ key: 'interval', value: '0' })
+    expect(periods.filter(ms => ms === 0 || ms === 300_000)).toEqual([])
+    expect(store.get('settings:refreshMs')).toBe(0)
+
+    await ui.select({ key: 'interval', value: '30000' })
+    await ui.unmount()
+  }
+})
+
+test('前のセッションで選んだ更新間隔で始まる', async ($, on) => {
+  const periods: number[] = []
+  on('command.register', () => ({ value: { command: 'worktrees' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  // かけた間隔だけ記録し、周期は断って止める（テストの後まで回り続けないように）
+  on('clock.every', (_, e) => {
+    periods.push(e.ms)
+
+    return { deny: 'テストでは回さない' }
+  })
+  on('clock.now', () => ({ value: 0 }))
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { USERPROFILE: 'C:/Users/me' })
+  mock.store(on, { 'settings:refreshMs': 600_000 })
+  on('process.run', () => ok(''))
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  expect(periods).toContain(600_000)
+  expect(periods).not.toContain(30_000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'refresh' })
+  expect((await ui.find({ key: 'interval' }))?.props.value).toBe('600000')
+  await ui.unmount()
+})
