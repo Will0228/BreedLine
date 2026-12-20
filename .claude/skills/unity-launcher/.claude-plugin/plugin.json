@@ -1,0 +1,1 @@
+{ "name": "unity-launcher", "version": "0.1.0", "description": "Unity エディタの起動と Play/Stop をボタンで行うパネル（試作）", "types": "./types/index.d.ts" }

@@ -121,3 +121,6 @@ $RECYCLE.BIN/
 *.bak
 *.swp
 *~
+
+# Claude Code mod: エンジンが生成する型定義
+.claude/skills/*/.claude-plugin/types/
