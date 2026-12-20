@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
   plugin: 'worktree-overview',
@@ -23,7 +23,22 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('clock.every', () => ({ value: undefined }))
-  on('clock.now', () => ({ value: Date.UTC(2026, 11, 20, 3, 4, 5) }))
+  const NOW = Date.UTC(2026, 11, 20, 3, 4, 5)
+  on('clock.now', () => ({ value: NOW }))
+  on('session.id', () => ({ value: 'self' }))
+  mock.env(on, { USERPROFILE: 'C:/Users/me' })
+  // A の会話ログは 30 秒前に更新された。同期の記録は止まっている
+  on('fs.list', (_, e) =>
+    e.path.replace(/\\/g, '/') === 'C:/Users/me/.claude/projects/C--w-A'
+      ? { value: [{ name: 's.jsonl', kind: 'file', size: 1, mtimeMs: NOW - 30_000, isLink: false }] }
+      : { deny: 'ENOENT' },
+  )
+  // 別のセッションが書いた記録: B では 3 分前から作業中、A のものは heartbeat が止まっている
+  mock.store(on, {
+    'activity:other-b': { cwd: 'C:\\w\\B\\', isBusy: true, since: NOW - 3 * 60_000, prompt: 'Player の移動を実装して', heartbeat: NOW - 10_000 },
+    'activity:other-a': { cwd: 'C:/w/A', isBusy: true, since: NOW - 60 * 60_000, prompt: '古い', heartbeat: NOW - 10 * 60_000 },
+    'activity:gone': { cwd: 'C:/w/A', isBusy: false, since: 0, prompt: '', heartbeat: NOW - 2 * 24 * 60 * 60_000 },
+  })
   const commands: string[] = []
   let aShow = 'commit abc\n+initial\n'
   let bDiff = 'diff --git a/a.cs b/a.cs\n+class A {}\n'
@@ -57,7 +72,7 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
       return ok('')
     }
     if (argv.includes('C:/w/B status')) {
-      return ok(' M a.cs\n?? b.cs\n')
+      return ok(' M a.cs\n?? b.cs\n' + Array.from({ length: 30 }, (_, i) => ` M Assets/x${i}.prefab\n`).join(''))
     }
     if (argv.includes('C:/w/B diff HEAD')) {
       return ok(bDiff)
@@ -80,15 +95,44 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
     const ui = await $.ui.mount({ ...PANE, surface })
     await ui.press({ key: 'refresh' })
     expect((await ui.find({ type: 'Text', text: /^feature$/ }))?.text).toBe('feature')
-    expect((await ui.find({ type: 'Text', text: /2 件/ }))?.text).toBe('未コミットの変更 2 件')
+    expect(await ui.find({ type: 'Text', text: /32 件/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /変更なし/ }))?.text).toBe('変更なし')
     expect((await ui.find({ type: 'Text', text: /起動中/ }))?.text).toBe('Unity: 起動中')
 
+    // 各ワークツリーの Claude の作業状態（パスの書き方の違いは同じワークツリーとみなす）
+    expect((await ui.find({ type: 'Text', text: /作業中（/ }))?.text).toBe('🤖 Claude: 作業中（3 分）')
+    expect((await ui.find({ type: 'Text', text: /Player/ }))?.text).toBe('「Player の移動を実装して」')
+    // 同期は止まっているが会話ログが最近更新されているので、動いている可能性として出す
+    expect((await ui.find({ type: 'Text', text: /可能性/ }))?.text).toBe('🤖 Claude: 作業中の可能性（同期なし・ログ 1 分未満前に更新）')
+
     // 片方の枠で「変更」を選ぶと、その枠だけ他の項目が消える
     await ui.press({ key: 'changes:C:/w/B' })
-    expect((await ui.find({ type: 'Text', text: /2 件/ }))?.text).toBe('未コミットの変更 2 件')
+    expect(await ui.find({ type: 'Text', text: /32 件/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /起動中/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /停止/ }))?.text).toBe('Unity: 停止')
+
+    // 📝 の枠にはタブが出て、「アセット毎」では要約ボタンが隠れる
+    await ui.press({ key: 'tab-assets:C:/w/B' })
+    expect(await ui.find({ key: 'summary:C:/w/B' })).toBeUndefined()
+
+    // .cs とそれ以外に分かれ、入りきらない分は ▼ で送る
+    expect((await ui.find({ type: 'Text', text: /^C# スクリプト/ }))?.text).toBe('C# スクリプト（2）')
+    expect((await ui.find({ type: 'Text', text: /a\.cs$/ }))?.text).toBe('変更 a.cs')
+    expect((await ui.find({ type: 'Text', text: /b\.cs$/ }))?.text).toBe('新規 b.cs')
+    expect(await ui.find({ type: 'Text', text: /x29\.prefab/ })).toBeUndefined()
+    expect(await ui.find({ key: 'up:C:/w/B' })).toBeUndefined()
+    for (let i = 0; i < 20 && !(await ui.find({ type: 'Text', text: /x29\.prefab/ })); i++) {
+      await ui.press({ key: 'down:C:/w/B' })
+    }
+    expect((await ui.find({ type: 'Text', text: /x29\.prefab/ }))?.text).toBe('変更 Assets/x29.prefab')
+    expect(await ui.find({ key: 'down:C:/w/B' })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^C# スクリプト/ })).toBeUndefined()
+    while (await ui.find({ key: 'up:C:/w/B' })) {
+      await ui.press({ key: 'up:C:/w/B' })
+    }
+    expect((await ui.find({ type: 'Text', text: /^C# スクリプト/ }))?.text).toBe('C# スクリプト（2）')
+    await ui.press({ key: 'tab-summary:C:/w/B' })
+    expect(await ui.find({ key: 'tab-summary:C:/w/A' })).toBeUndefined()
 
     // 要約ボタンは「変更」を選んだ枠にだけ出て、未コミットの差分を要約する
     expect(await ui.find({ key: 'summary:C:/w/A' })).toBeUndefined()

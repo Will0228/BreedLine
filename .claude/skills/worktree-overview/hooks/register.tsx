@@ -1,15 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { CellView, DiffSummary, Overview, UnityAction, WorktreeRow } from '../types'
+import type {
+  CellView,
+  ChangedFile,
+  ChangesTab,
+  ClaudeActivity,
+  DiffSummary,
+  Overview,
+  UnityAction,
+  WorktreeRow,
+} from '../types'
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
 const REFRESH_MS = 30_000
 // 1 ワークツリーの枠に最低限必要な行数（外枠の線 2 行 + 見出しの枠 3 行 + ボタンの列 4 行）
 const MIN_ROW_HEIGHT = 9
-// 右端のボタンの列に確保する横幅
-const BUTTONS_WIDTH = 6
 
 // Unity の GridLayout のように並べる。4 つなら 2 × 2、5〜6 つなら 3 列 × 2 行
 const gridOf = (count: number) => {
@@ -24,7 +31,7 @@ const chunk = <T,>(items: T[], size: number): T[][] =>
 const overview = atom(
   { plugin: 'worktree-overview', key: 'overview' } as const,
   { rows: [], updatedAt: '', error: null },
-  { shape: 'overview-2' },
+  { shape: 'overview-3' },
 )
 
 // 枠の右端に縦に並べるボタン。1 つの枠につき 1 つだけ選ぶ
@@ -37,6 +44,40 @@ const VIEWS: { view: CellView; icon: string; label: string }[] = [
 const LEGEND = VIEWS.map(v => `${v.icon} ${v.label}`).join('  ')
 
 const views = atom({ plugin: 'worktree-overview', key: 'views' } as const, {})
+
+// 📝 の枠でフォルダ名の下に並べるタブ
+const TABS: { tab: ChangesTab; label: string }[] = [
+  { tab: 'summary', label: '☰ 要約' },
+  { tab: 'assets', label: '☰ アセット毎' },
+]
+const tabs = atom({ plugin: 'worktree-overview', key: 'tabs' } as const, {})
+const scrolls = atom({ plugin: 'worktree-overview', key: 'scrolls' } as const, {})
+
+const STATUS_MARK: Record<string, string> = { M: '変更', A: '追加', D: '削除', R: '改名', C: '複製', U: '競合', '?': '新規' }
+
+// git status --porcelain の 1 行を、表示用の印とパスにする。改名は新しいパスを使う
+const parseStatusLine = (line: string): ChangedFile => {
+  const code = line.slice(0, 2)
+  const path = line.slice(3).split(' -> ').pop() ?? ''
+  const letter = [...code].find(c => c !== ' ') ?? '?'
+
+  return { mark: STATUS_MARK[letter] ?? letter, path }
+}
+
+// 【アセット毎】の一覧の 1 行。見出しかファイル
+type AssetLine = { key: string; heading?: string; file?: ChangedFile }
+
+// 一旦 C# スクリプト（.cs）とそれ以外に分ける。.cs.meta は「それ以外」
+const assetLines = (files: ChangedFile[]): AssetLine[] => {
+  const scripts = files.filter(f => f.path.toLowerCase().endsWith('.cs'))
+  const others = files.filter(f => !f.path.toLowerCase().endsWith('.cs'))
+  const group = (name: string, list: ChangedFile[]): AssetLine[] =>
+    list.length === 0
+      ? []
+      : [{ key: `h:${name}`, heading: `${name}（${list.length}）` }, ...list.map(f => ({ key: `f:${f.path}`, file: f }))]
+
+  return [...group('C# スクリプト', scripts), ...group('それ以外', others)]
+}
 
 const actions = atom({ plugin: 'worktree-overview', key: 'actions' } as const, {})
 
@@ -211,7 +252,8 @@ async function load($: EngineInterface) {
     const rows: WorktreeRow[] = await Promise.all(
       worktrees.map(async w => {
         const [status, log, diff] = await Promise.all([
-          $.process.run(['git', '-C', w.path, 'status', '--porcelain']),
+          // 日本語のパスを \343... のように崩さず、新しいフォルダの中身も 1 ファイルずつ出す
+          $.process.run(['git', '-c', 'core.quotepath=false', '-C', w.path, 'status', '--porcelain', '-uall']),
           $.process.run(['git', '-C', w.path, 'log', '-1', '--format=%h %s (%cr)']),
           collectDiff($, w.path),
         ])
@@ -222,6 +264,10 @@ async function load($: EngineInterface) {
           name: w.path.replace(/\\/g, '/').split('/').pop() ?? w.path,
           branch: w.branch,
           changes: status.stdout.split(/\r?\n/).filter(l => l.trim() !== '').length,
+          files: status.stdout
+            .split(/\r?\n/)
+            .filter(l => l.trim() !== '')
+            .map(parseStatusLine),
           lastCommit: log.stdout.trim(),
           unity: state ? (UNITY_LABEL[state] ?? state) : '停止',
           diffKey: diff.key,
@@ -236,12 +282,166 @@ async function load($: EngineInterface) {
   }
 }
 
+// ── 各ワークツリーの Claude の作業状態 ──
+// 他のセッションを直接見る手段は無いので、各セッションが自分の状態を
+// セッション間で共有される $.store に書き、パネルはそれを読む
+const ACTIVITY_PREFIX = 'activity:'
+const ACTIVITY_POLL_MS = 5_000
+// 生きているセッションはこの間隔で heartbeat を書く
+const HEARTBEAT_MS = 60_000
+// heartbeat がこれより古ければ、そのセッションは落ちたとみなす
+const STALE_MS = 3 * 60_000
+// これより古い記録は掃除する
+const FORGET_MS = 24 * 60 * 60_000
+
+const claude = atom({ plugin: 'worktree-overview', key: 'claude' } as const, {})
+
+// 同期（$.store）が届かなくても動きを拾えるよう、1 分に 1 回、各ワークツリーの
+// 会話ログ（~/.claude/projects/<フォルダ名を変換したもの>/*.jsonl）の更新時刻を見る。
+// フォルダを 1 つずつ一覧するだけなので軽い
+const LOG_CHECK_MS = 60_000
+// ログがこの時間内に更新されていれば、Claude が動いているとみなす
+const LOG_ACTIVE_MS = 2 * 60_000
+
+const claudeLogs = atom({ plugin: 'worktree-overview', key: 'claudeLogs' } as const, {})
+
+// Claude Code は会話ログのフォルダ名に、作業フォルダのパスの英数字以外を - にしたものを使う
+const projectDirName = (path: string) => path.replace(/[^A-Za-z0-9]/g, '-')
+
+async function checkLogs($: EngineInterface) {
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  if (!home) {
+    return
+  }
+  const rows = (await read($, overview)).rows
+  const found: Record<string, number> = {}
+  await Promise.all(
+    rows.map(async row => {
+      try {
+        const entries = await $.fs.list(`${home}/.claude/projects/${projectDirName(row.path)}`)
+        const newest = Math.max(0, ...entries.filter(f => f.kind === 'file' && f.name.endsWith('.jsonl')).map(f => f.mtimeMs))
+        if (newest > 0) {
+          found[normalize(row.path)] = newest
+        }
+      } catch {
+        // そのワークツリーで Claude を開いたことが無ければフォルダが無い
+      }
+    }),
+  )
+  await update($, claudeLogs, () => found)
+}
+
+// このセッション自身の記録（再読み込みで消えるが、session.start がまた入れ直す）
+let self: { key: string; activity: ClaudeActivity } | null = null
+
+async function writeSelf($: EngineInterface, change: Partial<ClaudeActivity>) {
+  if (!self) {
+    return
+  }
+  self.activity = { ...self.activity, ...change, heartbeat: await $.clock.now() }
+  await $.store.set(self.key, self.activity)
+}
+
+async function pollActivity($: EngineInterface) {
+  const now = await $.clock.now()
+  const byPath: Record<string, ClaudeActivity[]> = {}
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(ACTIVITY_PREFIX)) {
+      continue
+    }
+    const one = (await $.store.get(key)) as ClaudeActivity | undefined
+    if (!one || now - one.heartbeat > FORGET_MS) {
+      await $.store.delete(key)
+      continue
+    }
+    ;(byPath[normalize(one.cwd)] ??= []).push(one)
+  }
+  await update($, claude, () => byPath)
+}
+
+const ago = (ms: number) => {
+  const minutes = Math.floor(ms / 60_000)
+
+  return minutes < 1 ? '1 分未満' : minutes < 60 ? `${minutes} 分` : `${Math.floor(minutes / 60)} 時間`
+}
+
+// 1 つのワークツリーの表示。複数のセッションがあれば、作業中のものを優先する。
+// 同期の記録が無い・止まっているのに会話ログが最近更新されていれば、動いている可能性として出す
+const describeClaude = (list: ClaudeActivity[] | undefined, logAt: number | undefined, now: number) => {
+  const synced = describeSynced(list, now)
+  const isLogActive = logAt !== undefined && now - logAt <= LOG_ACTIVE_MS
+  if (synced.isUnknown && isLogActive) {
+    return {
+      text: `🤖 Claude: 作業中の可能性（同期なし・ログ ${ago(now - logAt)}前に更新）`,
+      prompt: '',
+      color: 'warning' as const,
+    }
+  }
+
+  return synced
+}
+
+const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
+  const alive = (list ?? []).filter(a => now - a.heartbeat <= STALE_MS)
+  const busy = alive.filter(a => a.isBusy).sort((a, b) => a.since - b.since)[0]
+  if (busy) {
+    return { text: `🤖 Claude: 作業中（${ago(now - busy.since)}）`, prompt: busy.prompt, color: 'success' as const, isUnknown: false }
+  }
+  const last = [...alive].sort((a, b) => b.since - a.since)[0]
+  if (last) {
+    return { text: `🤖 Claude: 待機中（${ago(now - last.since)}前に完了）`, prompt: '', color: undefined, isUnknown: false }
+  }
+  if ((list ?? []).length > 0) {
+    return { text: '🤖 Claude: 不明（応答なし）', prompt: '', color: 'warning' as const, isUnknown: true }
+  }
+
+  return { text: '🤖 Claude: なし', prompt: '', color: undefined, isUnknown: true }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
     $.clock.every(REFRESH_MS, () => void refresh($))
+
+    const now = await $.clock.now()
+    self = {
+      key: `${ACTIVITY_PREFIX}${await $.session.id()}`,
+      activity: { cwd: e.cwd, isBusy: false, since: now, prompt: '', heartbeat: now },
+    }
+    await writeSelf($, {})
+    void pollActivity($)
+    $.clock.every(HEARTBEAT_MS, () => void writeSelf($, {}))
+    $.clock.every(ACTIVITY_POLL_MS, () => void pollActivity($))
+    void refresh($).then(() => checkLogs($))
+    $.clock.every(LOG_CHECK_MS, () => void checkLogs($))
+
+    return next(e)
+  })
+
+  // サブエージェントの開始・終了は数えない。メインの会話の作業だけを見る
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      await writeSelf($, { isBusy: true, since: await $.clock.now(), prompt: e.text.replace(/\s+/g, ' ').slice(0, 60) })
+    }
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      await writeSelf($, { isBusy: false, since: await $.clock.now() })
+    }
+
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (self) {
+      await $.store.delete(self.key)
+      self = null
+    }
 
     return next(e)
   })
@@ -259,33 +459,91 @@ export const register: Register = on => {
     const selected = await read($, views)
     const results = await read($, actions)
     const summaryOf = await read($, summaries)
+    const tabOf = await read($, tabs)
+    const scrollOf = await read($, scrolls)
+    const claudeOf = await read($, claude)
+    const logOf = await read($, claudeLogs)
+    const clockNow = await $.clock.now()
 
-    // ペインの縦横をグリッドの行数・列数で割って、1 マスの大きさを決める
+    // マスの大きさは文字数の固定値で指定しない。VS Code などは文字数をそのまま
+    // ピクセルに置き換えないので、固定値だとマスが重なる。
+    // 横は「幅 0 から均等に伸びる」、縦は段ごとに均等に伸ばして分ける
     const bodyRows = e.props.scroll.bodyRows
     const listRows = bodyRows - 2 - (now.error ? 1 : 0)
     const grid = gridOf(now.rows.length)
     const cellHeight = Math.max(MIN_ROW_HEIGHT, Math.floor(listRows / grid.rows))
-    const cellWidth = Math.floor(e.props.bodyColumns / grid.columns)
-    // 枠線と左右の余白（計 4）、ボタンの列、間の 1 を引いた残りが内容の幅
-    const contentWidth = Math.max(1, cellWidth - 4 - BUTTONS_WIDTH - 1)
 
     return (
       <Box flexDirection="column" minHeight={bodyRows}>
         <Box gap="sm">
           <Text dimColor>{now.updatedAt ? `更新 ${now.updatedAt}（30秒ごと）` : '読み込み中…'}</Text>
-          <Button key="refresh" dimColor onPress={() => refresh($)}>
+          <Button key="refresh" dimColor onPress={() => refresh($).then(() => checkLogs($))}>
             更新
           </Button>
         </Box>
         <Text dimColor wrap="truncate-end">{LEGEND}</Text>
         {now.error && <Text color="error">{now.error}</Text>}
         {chunk(now.rows, grid.columns).map(line => (
-          <Box key={line[0].path} flexDirection="row" height={cellHeight} flexShrink={0}>
+          <Box key={line.map(r => r.path).join("|")} flexDirection="row" flexGrow={1} alignItems="stretch" minHeight={MIN_ROW_HEIGHT}>
             {line.map(row => {
               const view = selected[row.path] ?? 'all'
               const shows = (item: CellView) => view === 'all' || view === item
               const result = results[row.path]
               const summary = summaryOf[row.path]
+              const tab = tabOf[row.path] ?? 'summary'
+
+              // 一覧が枠に入りきらないときは ▲▼ で表示する範囲を送る。
+              // パネルのスクロール（overflowY）はターミナル専用で 1 か所しか使えないため、自前で送る
+              const renderAssets = (r: WorktreeRow) => {
+                const lines = assetLines(r.files)
+                if (lines.length === 0) {
+                  return <Text dimColor>変更されたファイルはありません</Text>
+                }
+                // 外枠 2・見出しの枠 3・タブ 1・▲▼の行 1 を引いた残り
+                const visible = Math.max(3, cellHeight - 7)
+                const maxTop = Math.max(0, lines.length - visible)
+                const top = Math.min(scrollOf[r.path] ?? 0, maxTop)
+                const scrollTo = (next: number) =>
+                  update($, scrolls, old => ({ ...old, [r.path]: Math.max(0, Math.min(maxTop, next)) }))
+
+                return (
+                  <Box flexDirection="column">
+                    {lines.slice(top, top + visible).map(l =>
+                      l.heading ? (
+                        <Text key={l.key} bold color="suggestion" wrap="truncate-end">
+                          {l.heading}
+                        </Text>
+                      ) : (
+                        <Text key={l.key} wrap="truncate-end">
+                          <Text dimColor>{l.file?.mark} </Text>
+                          {l.file?.path}
+                        </Text>
+                      ),
+                    )}
+                    {maxTop > 0 && (
+                      <Box flexDirection="row" gap="sm">
+                        {top > 0 ? (
+                          <Button key={`up:${r.path}`} plain onPress={() => scrollTo(top - visible + 1)}>
+                            ▲
+                          </Button>
+                        ) : (
+                          <Text dimColor>▲</Text>
+                        )}
+                        {top < maxTop ? (
+                          <Button key={`down:${r.path}`} plain onPress={() => scrollTo(top + visible - 1)}>
+                            ▼
+                          </Button>
+                        ) : (
+                          <Text dimColor>▼</Text>
+                        )}
+                        <Text dimColor>
+                          {top + 1}–{Math.min(top + visible, lines.length)} / {lines.length}
+                        </Text>
+                      </Box>
+                    )}
+                  </Box>
+                )
+              }
 
               return (
                 <Box
@@ -293,28 +551,42 @@ export const register: Register = on => {
                   flexDirection="column"
                   borderStyle="round"
                   paddingX={1}
-                  width={cellWidth}
-                  height={cellHeight}
-                  flexShrink={0}
+                  width={0}
+                  flexGrow={1}
+                  flexShrink={1}
+                  minWidth={0}
                 >
                   <Box gap="sm" borderStyle="single" borderColor="suggestion" paddingX={1} flexShrink={0}>
                     <Text bold wrap="truncate-end">{row.name}</Text>
                     <Text color="suggestion" wrap="truncate-end">{row.branch}</Text>
                   </Box>
-                  <Box flexDirection="row" flexWrap="nowrap" alignItems="flex-start" justifyContent="space-between">
-                    <Box flexDirection="column" width={contentWidth} flexShrink={1} minWidth={0} overflow="hidden">
-                      {shows('changes') && (
-                        <Text dimColor={row.changes === 0} color={row.changes > 0 ? 'warning' : undefined} wrap="truncate-end">
-                          {row.changes === 0 ? '変更なし' : `未コミットの変更 ${row.changes} 件`}
-                        </Text>
-                      )}
+                  <Box flexDirection="row" flexWrap="nowrap" alignItems="flex-start" gap="sm">
+                    <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
                       {view === 'changes' && (
+                        <Box flexDirection="row" gap="xs" flexShrink={0}>
+                          {TABS.map(t => (
+                            <Button
+                              key={`tab-${t.tab}:${row.path}`}
+                              variant={tab === t.tab ? 'primary' : 'secondary'}
+                              dimColor={tab !== t.tab}
+                              onPress={() => update($, tabs, old => ({ ...old, [row.path]: t.tab }))}
+                            >
+                              {t.label}
+                            </Button>
+                          ))}
+                        </Box>
+                      )}
+                      {view === 'changes' && tab === 'assets' && renderAssets(row)}
+                      {shows('changes') && (view !== 'changes' || tab === 'summary') && row.changes === 0 && (
+                        <Text dimColor wrap="truncate-end">変更なし</Text>
+                      )}
+                      {view === 'changes' && tab === 'summary' && (
                         <Box flexDirection="column" alignItems="flex-start">
                           {summary?.diffKey === row.diffKey ? (
                             <Text dimColor wrap="truncate-end">要約済み（差分が変わると押せます）</Text>
                           ) : (
                             <Button key={`summary:${row.path}`} onPress={() => summarize($, row.path)}>
-                              変更差分の要約
+                              変更差分を要約させる
                             </Button>
                           )}
                           {summary && (
@@ -329,6 +601,19 @@ export const register: Register = on => {
                         </Box>
                       )}
                       {shows('commit') && <Text dimColor wrap="truncate-end">{row.lastCommit}</Text>}
+                      {view === 'all' &&
+                        (() => {
+                          const c = describeClaude(claudeOf[normalize(row.path)], logOf[normalize(row.path)], clockNow)
+
+                          return (
+                            <>
+                              <Text color={c.color} dimColor={!c.color} wrap="truncate-end">
+                                {c.text}
+                              </Text>
+                              {c.prompt && <Text dimColor wrap="truncate-end">「{c.prompt}」</Text>}
+                            </>
+                          )
+                        })()}
                       {shows('unity') && (
                         <Text dimColor={row.unity === '停止'} wrap="truncate-end">Unity: {row.unity}</Text>
                       )}
@@ -348,7 +633,7 @@ export const register: Register = on => {
                         </Box>
                       )}
                     </Box>
-                    <Box flexDirection="column" alignItems="flex-end" width={BUTTONS_WIDTH} flexShrink={0}>
+                    <Box flexDirection="column" alignItems="flex-end" flexShrink={0}>
                       {VIEWS.map(v => (
                         <Button
                           key={`${v.view}:${row.path}`}
@@ -362,6 +647,10 @@ export const register: Register = on => {
                 </Box>
               )
             })}
+            {/* 最後の段の空きを見えないマスで埋め、他の段と同じ幅にそろえる */}
+            {Array.from({ length: grid.columns - line.length }, (_, i) => (
+              <Box key={`filler:${i}`} width={0} flexGrow={1} flexShrink={1} minWidth={0} />
+            ))}
           </Box>
         ))}
       </Box>
