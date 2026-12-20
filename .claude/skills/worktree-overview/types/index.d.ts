@@ -28,6 +28,8 @@ export type ClaudeActivity = {
   prompt: string
   // 最後に書き込んだ時刻。止まっていれば、そのセッションは落ちている
   heartbeat: number
+  // 人の返事（ツールの許可、質問への回答、プランの承認）を待っている
+  isWaiting?: boolean
 }
 
 // 📝 の枠のタブ
@@ -55,6 +57,8 @@ declare module 'claude-code' {
       claude: Record<string, ClaudeActivity[]>
       // 正規化したワークツリーのパスごとの、Claude の会話ログの最終更新時刻（ミリ秒）
       claudeLogs: Record<string, number>
+      // ターミナルで「指示待ち」を点滅させるための表示・非表示
+      blink: boolean
     }
   }
 }

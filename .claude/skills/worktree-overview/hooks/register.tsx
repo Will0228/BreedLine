@@ -296,6 +296,18 @@ const FORGET_MS = 24 * 60 * 60_000
 
 const claude = atom({ plugin: 'worktree-overview', key: 'claude' } as const, {})
 
+// 人の返事を待っている間ずっと止まるツール。呼ばれてから返るまでを「指示待ち」とする
+const ASKING_TOOLS = ['AskUserQuestion', 'ExitPlanMode']
+
+// 「指示待ち」の点滅。VS Code などは SVG の CSS アニメーションで点滅させ、mod は何もしない。
+// SVG を描けないターミナルだけ、誰かが指示待ちの間 1 秒ごとに描き直す
+const BLINK_MS = 1_000
+const blink = atom({ plugin: 'worktree-overview', key: 'blink' } as const, true)
+const WAITING_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="60" height="18">
+<style>@keyframes b{50%{opacity:0}}text{animation:b 1s steps(1) infinite}</style>
+<text x="0" y="14" fill="#ff3b3b" font-weight="bold" font-size="13" font-family="sans-serif">指示待ち</text>
+</svg>`
+
 // 同期（$.store）が届かなくても動きを拾えるよう、1 分に 1 回、各ワークツリーの
 // 会話ログ（~/.claude/projects/<フォルダ名を変換したもの>/*.jsonl）の更新時刻を見る。
 // フォルダを 1 つずつ一覧するだけなので軽い
@@ -370,32 +382,41 @@ const ago = (ms: number) => {
 const describeClaude = (list: ClaudeActivity[] | undefined, logAt: number | undefined, now: number) => {
   const synced = describeSynced(list, now)
   const isLogActive = logAt !== undefined && now - logAt <= LOG_ACTIVE_MS
+  if (synced.isWaiting) {
+    return { ...synced, isWorking: true }
+  }
   if (synced.isUnknown && isLogActive) {
     return {
       text: `🤖 Claude: 作業中の可能性（同期なし・ログ ${ago(now - logAt)}前に更新）`,
       prompt: '',
       color: 'warning' as const,
+      isWorking: true,
+      isWaiting: false,
     }
   }
 
-  return synced
+  return { ...synced, isWorking: synced.isBusy }
 }
 
 const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
   const alive = (list ?? []).filter(a => now - a.heartbeat <= STALE_MS)
+  const waiting = alive.find(a => a.isWaiting)
+  if (waiting) {
+    return { text: '🤖 Claude: 指示待ち', prompt: waiting.prompt, color: 'error' as const, isUnknown: false, isBusy: true, isWaiting: true }
+  }
   const busy = alive.filter(a => a.isBusy).sort((a, b) => a.since - b.since)[0]
   if (busy) {
-    return { text: `🤖 Claude: 作業中（${ago(now - busy.since)}）`, prompt: busy.prompt, color: 'success' as const, isUnknown: false }
+    return { text: `🤖 Claude: 作業中（${ago(now - busy.since)}）`, prompt: busy.prompt, color: 'success' as const, isUnknown: false, isBusy: true, isWaiting: false }
   }
   const last = [...alive].sort((a, b) => b.since - a.since)[0]
   if (last) {
-    return { text: `🤖 Claude: 待機中（${ago(now - last.since)}前に完了）`, prompt: '', color: undefined, isUnknown: false }
+    return { text: `🤖 Claude: 待機中（${ago(now - last.since)}前に完了）`, prompt: '', color: undefined, isUnknown: false, isBusy: false, isWaiting: false }
   }
   if ((list ?? []).length > 0) {
-    return { text: '🤖 Claude: 不明（応答なし）', prompt: '', color: 'warning' as const, isUnknown: true }
+    return { text: '🤖 Claude: 不明（応答なし）', prompt: '', color: 'warning' as const, isUnknown: true, isBusy: false, isWaiting: false }
   }
 
-  return { text: '🤖 Claude: なし', prompt: '', color: undefined, isUnknown: true }
+  return { text: '🤖 Claude: なし', prompt: '', color: undefined, isUnknown: true, isBusy: false, isWaiting: false }
 }
 
 export const register: Register = on => {
@@ -416,6 +437,16 @@ export const register: Register = on => {
     $.clock.every(ACTIVITY_POLL_MS, () => void pollActivity($))
     void refresh($).then(() => checkLogs($))
     $.clock.every(LOG_CHECK_MS, () => void checkLogs($))
+    $.clock.every(BLINK_MS, async () => {
+      const now = await $.clock.now()
+      const all = Object.values(await read($, claude)).flat()
+      const isAnyWaiting = all.some(a => a.isWaiting && now - a.heartbeat <= STALE_MS)
+      const shown = await read($, blink)
+      // 誰も待っていなければ書かない（描き直しも起きない）
+      if (isAnyWaiting || !shown) {
+        await update($, blink, old => !isAnyWaiting || !old)
+      }
+    })
 
     return next(e)
   })
@@ -431,7 +462,50 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await writeSelf($, { isBusy: false, since: await $.clock.now() })
+      await writeSelf($, { isBusy: false, isWaiting: false, since: await $.clock.now() })
+    }
+
+    return next(e)
+  })
+
+  // ツールの許可: エンジンの判断が「聞く」なら、人の返事を待つ。サブエージェントの許可も人が答える。
+  // mod 自身のファイル操作など（op 付き）は数えない
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (verdict.decision === 'ask' && e.op === undefined && !ASKING_TOOLS.includes(e.tool)) {
+      await writeSelf($, { isWaiting: true })
+    }
+
+    return verdict
+  })
+
+  // 許可されて実際に動き出したら、待ちは終わり
+  on('tool.run', async ($, e, next) => {
+    if (self?.activity.isWaiting && !ASKING_TOOLS.includes(e.tool)) {
+      await writeSelf($, { isWaiting: false })
+    }
+
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const isAsking = ASKING_TOOLS.includes(e.tool)
+    if (isAsking) {
+      await writeSelf($, { isWaiting: true })
+    }
+    try {
+      return await next(e)
+    } finally {
+      // 断られた・答えた・終わった、のどれでも待ちは終わり
+      if (self?.activity.isWaiting) {
+        await writeSelf($, { isWaiting: false })
+      }
+    }
+  })
+
+  on('turn.abort', async ($, e, next) => {
+    if (self?.activity.isWaiting) {
+      await writeSelf($, { isWaiting: false })
     }
 
     return next(e)
@@ -463,6 +537,11 @@ export const register: Register = on => {
     const scrollOf = await read($, scrolls)
     const claudeOf = await read($, claude)
     const logOf = await read($, claudeLogs)
+    // 点滅の状態をまだ書いていなければ表示する
+    const isBlinkOn = (await read($, blink)) !== false
+    // Svg を持たない描画先（ターミナル）もあるので、有るときだけ取り出す
+    const table = $.ui.resolve(e)
+    const Svg = 'Svg' in table ? table.Svg : undefined
     const clockNow = await $.clock.now()
 
     // マスの大きさは文字数の固定値で指定しない。VS Code などは文字数をそのまま
@@ -491,6 +570,7 @@ export const register: Register = on => {
               const result = results[row.path]
               const summary = summaryOf[row.path]
               const tab = tabOf[row.path] ?? 'summary'
+              const activity = describeClaude(claudeOf[normalize(row.path)], logOf[normalize(row.path)], clockNow)
 
               // 一覧が枠に入りきらないときは ▲▼ で表示する範囲を送る。
               // パネルのスクロール（overflowY）はターミナル専用で 1 か所しか使えないため、自前で送る
@@ -559,6 +639,27 @@ export const register: Register = on => {
                   <Box gap="sm" borderStyle="single" borderColor="suggestion" paddingX={1} flexShrink={0}>
                     <Text bold wrap="truncate-end">{row.name}</Text>
                     <Text color="suggestion" wrap="truncate-end">{row.branch}</Text>
+                    {activity.isWaiting ? (
+                      <>
+                        <Box flexGrow={1} />
+                        {e.surface !== 'terminal' && Svg ? (
+                          <Svg source={WAITING_SVG} alt="指示待ち" width={60} height={18} />
+                        ) : (
+                          <Text color="red" bold>
+                            {isBlinkOn ? '指示待ち' : '        '}
+                          </Text>
+                        )}
+                      </>
+                    ) : (
+                      activity.isWorking && (
+                        <>
+                          <Box flexGrow={1} />
+                          <Text color="yellow" bold>
+                            作業中
+                          </Text>
+                        </>
+                      )
+                    )}
                   </Box>
                   <Box flexDirection="row" flexWrap="nowrap" alignItems="flex-start" gap="sm">
                     <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
@@ -603,7 +704,7 @@ export const register: Register = on => {
                       {shows('commit') && <Text dimColor wrap="truncate-end">{row.lastCommit}</Text>}
                       {view === 'all' &&
                         (() => {
-                          const c = describeClaude(claudeOf[normalize(row.path)], logOf[normalize(row.path)], clockNow)
+                          const c = activity
 
                           return (
                             <>

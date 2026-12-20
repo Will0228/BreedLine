@@ -102,6 +102,9 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
     // 各ワークツリーの Claude の作業状態（パスの書き方の違いは同じワークツリーとみなす）
     expect((await ui.find({ type: 'Text', text: /作業中（/ }))?.text).toBe('🤖 Claude: 作業中（3 分）')
     expect((await ui.find({ type: 'Text', text: /Player/ }))?.text).toBe('「Player の移動を実装して」')
+    // 作業中のワークツリーは、フォルダ名の行の右端に「作業中」が出る（B は同期、A はログから）
+    expect((await ui.find({ type: 'Text', text: /^作業中$/ }))?.text).toBe('作業中')
+
     // 同期は止まっているが会話ログが最近更新されているので、動いている可能性として出す
     expect((await ui.find({ type: 'Text', text: /可能性/ }))?.text).toBe('🤖 Claude: 作業中の可能性（同期なし・ログ 1 分未満前に更新）')
 
@@ -176,4 +179,39 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
     expect((await ui.find({ type: 'Text', text: /起動中/ }))?.text).toBe('Unity: 起動中')
     await ui.unmount()
   }
+})
+
+test('人の返事を待っているワークツリーは、フォルダ名の行に赤の「指示待ち」を出す', async ($, on) => {
+  const NOW = Date.UTC(2026, 11, 20, 3, 4, 5)
+  on('command.register', () => ({ value: { command: 'worktrees' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: NOW }))
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { USERPROFILE: 'C:/Users/me' })
+  mock.store(on, {
+    'activity:other': { cwd: 'C:/w/A', isBusy: true, isWaiting: true, since: NOW - 60_000, prompt: 'x', heartbeat: NOW },
+  })
+  on('process.run', (_, e) =>
+    e.argv.join(' ').startsWith('git worktree list') ? ok('worktree C:/w/A\nHEAD 1\nbranch refs/heads/main\n') : ok(''),
+  )
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+
+  // ターミナルは文字で描く（点滅は 1 秒ごとの描き直し）
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await term.press({ key: 'refresh' })
+  // 点滅しているので、点灯（指示待ち）か消灯（空白）のどちらかの赤い文字がある
+  const mark = await term.find({ type: 'Text', text: /^(指示待ち| {8})$/ })
+  expect(mark?.props.color).toBe('red')
+  expect(await term.find({ type: 'Text', text: /^作業中$/ })).toBeUndefined()
+  await term.unmount()
+
+  // VS Code は CSS アニメーションで点滅する SVG で描く
+  const code = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await code.press({ key: 'refresh' })
+  expect(await code.find({ type: 'Svg' })).toBeDefined()
+  await code.unmount()
 })
