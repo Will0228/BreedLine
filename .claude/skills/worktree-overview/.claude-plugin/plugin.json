@@ -1,0 +1,1 @@
+{ "name": "worktree-overview", "version": "0.1.0", "description": "同じリポジトリの全ワークツリーの状態を1つのパネルで一覧する（試作）", "types": "./types/index.d.ts" }
