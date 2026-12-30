@@ -11,6 +11,7 @@ import type {
   UnityAction,
   WorktreeRow,
 } from '../types'
+import { LAUNCHER_PANE, LAUNCHER_TITLE, registerLauncher } from './launcher'
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
@@ -534,7 +535,13 @@ const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
 }
 
 export const register: Register = on => {
+  registerLauncher(on)
+
   on('session.start', async ($, e, next) => {
+    // 先に開いて、タブが「Unity ランチャー」「ワークツリー一覧」の順に並ぶようにする
+    await $.command.register({ name: 'unity', description: 'Unity ランチャーのパネルを開く' })
+    void $.ui.open({ id: LAUNCHER_PANE, title: LAUNCHER_TITLE })
+
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
