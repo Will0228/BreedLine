@@ -45,6 +45,10 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
   on('ui.toast', () => ({ value: undefined }))
   const prompts: string[] = []
   on('model.complete', (_, e) => {
+    // エラーの翻訳は haiku、差分の要約は sonnet
+    if (e.model === 'haiku') {
+      return { value: { isAnswered: true, text: '未保存のシーンがあります', model: 'claude-haiku-5-5', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    }
     prompts.push(e.prompt)
     expect([e.model, e.effort]).toEqual(['sonnet', 'medium'])
 
@@ -172,7 +176,7 @@ test('各ワークツリーのブランチ・変更数・Unity の状態を表�
     // 閉じるときは --if-saved を付け、拒否されたら理由を出す
     await ui.press({ key: 'close:C:/w/B' })
     expect(commands[1]).toBe('unity close C:/w/B --if-saved --non-interactive --no-banner')
-    expect((await ui.find({ type: 'Text', text: /閉じられませんでした/ }))?.text).toBe('閉じられませんでした: unsaved scenes')
+    expect((await ui.find({ type: 'Text', text: /閉じられませんでした/ }))?.text).toBe('閉じられませんでした: 未保存のシーンがあります')
 
     // 「すべて」で元に戻る
     await ui.press({ key: 'all:C:/w/B' })
@@ -303,5 +307,106 @@ test('前のセッションで選んだ更新間隔で始まる', async ($, on) 
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   await ui.press({ key: 'refresh' })
   expect((await ui.find({ key: 'interval' }))?.props.value).toBe('600000')
+  await ui.unmount()
+})
+
+test('Unity の起動・終了のエラーは日本語に訳し、訳せなければ原文を出す', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'worktrees' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 0 }))
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { USERPROFILE: 'C:/Users/me' })
+  mock.store(on, {})
+  let canTranslate = true
+  const asked: string[] = []
+  on('model.complete', (_, e) => {
+    asked.push(String(e.prompt))
+
+    return canTranslate
+      ? { value: { isAnswered: true, text: '不明なオプションです: --if-saved\n', model: 'claude-haiku-5-5', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+      : { deny: 'モデルを呼べない' }
+  })
+  on('process.run', (_, e) => {
+    const argv = e.argv.join(' ')
+    if (argv.startsWith('unity close')) {
+      return { value: { ...ok('').value, exitCode: 2, stderr: "error: unknown option '--if-saved'\nAgent skill: unity skill show ...\n" } }
+    }
+
+    return argv.startsWith('git worktree list') ? ok('worktree C:/w/A\nHEAD 1\nbranch refs/heads/main\n') : ok('')
+  })
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'refresh' })
+  await ui.press({ key: 'unity:C:/w/A' })
+  await ui.press({ key: 'close:C:/w/A' })
+  expect(asked[0]).toContain("unknown option '--if-saved'")
+  expect(asked[0]).not.toContain('Agent skill:')
+  expect((await ui.find({ type: 'Text', text: /閉じられませんでした/ }))?.text).toBe('閉じられませんでした: 不明なオプションです: --if-saved')
+
+  canTranslate = false
+  await ui.press({ key: 'close:C:/w/A' })
+  expect((await ui.find({ type: 'Text', text: /閉じられませんでした/ }))?.text).toBe("閉じられませんでした: error: unknown option '--if-saved'")
+  await ui.unmount()
+})
+
+test('起動済みのワークツリーは、起動せずにその Unity を前面に表示する', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'worktrees' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 0 }))
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { HOME: '/Users/me' })
+  mock.store(on, {})
+  const unity = '/Applications/Unity/Hub/Editor/6000.0.1f1/Unity.app'
+  const editorA = `  101 ${unity}/Contents/MacOS/Unity -projectpath /w/My Game -useHub -hubIPC\n`
+  const editorB = `  202 ${unity}/Contents/MacOS/Unity -projectPath /w/B\n`
+  // アセット取り込み用の子プロセスは、画面が無いので起動中とは数えない
+  const worker = `  303 ${unity}/Contents/MacOS/Unity -adb2 -batchMode -noUpm -projectPath /w/C\n`
+  let processes = editorA + worker
+  const commands: string[][] = []
+  on('process.run', (_, e) => {
+    const argv = e.argv.join(' ')
+    if (argv.startsWith('ps ')) {
+      return ok(processes)
+    }
+    if (['open', 'osascript'].includes(e.argv[0] ?? '') || argv.startsWith('unity open')) {
+      commands.push([...e.argv])
+
+      return ok('')
+    }
+
+    return argv.startsWith('git worktree list')
+      ? ok('worktree /w/My Game\nHEAD 1\nbranch refs/heads/main\n\nworktree /w/C\nHEAD 2\nbranch refs/heads/c\n')
+      : ok('')
+  })
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'refresh' })
+  await ui.press({ key: 'unity:/w/My Game' })
+  await ui.press({ key: 'unity:/w/C' })
+  expect((await ui.find({ key: 'open:/w/C' }))?.text).toBe('Unityを起動する もしくは Unityを表示する')
+
+  // Unity が 1 つだけなら open
+  await ui.press({ key: 'open:/w/My Game' })
+  expect(commands.at(-1)).toEqual(['open', unity])
+  expect((await ui.find({ type: 'Text', text: /表示しました/ }))?.text).toBe('表示しました')
+
+  // 複数あれば PID で指定する
+  processes = editorA + editorB + worker
+  await ui.press({ key: 'open:/w/My Game' })
+  expect([commands.at(-1)?.[0], commands.at(-1)?.at(-1)]).toEqual(['osascript', '101'])
+
+  // 起動していないワークツリーは今まで通り起動する
+  await ui.press({ key: 'open:/w/C' })
+  expect(commands.at(-1)?.join(' ')).toBe('unity open /w/C --non-interactive --no-banner')
   await ui.unmount()
 })
