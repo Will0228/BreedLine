@@ -3,11 +3,14 @@ import type { Register } from 'claude-code'
 
 import type { LauncherStatus } from '../types'
 
-const PANE = 'unity-launcher'
-const TITLE = 'Unity ランチャー'
+// Unity ランチャーのパネル。VS Code は別のプラグインのパネルのタブに持ち主の名前を添えるので、
+// それが出ないようにワークツリー一覧と同じプラグインに置く
+
+export const LAUNCHER_PANE = 'unity-launcher'
+export const LAUNCHER_TITLE = 'Unity ランチャー'
 
 const status = atom(
-  { plugin: 'unity-launcher', key: 'status' } as const,
+  { plugin: 'worktree-overview', key: 'launcherStatus' } as const,
   { text: '待機中', isError: false, isBusy: false },
   { shape: 'status-1' },
 )
@@ -29,21 +32,15 @@ const ACTIONS: Record<'open' | 'play' | 'stop', Action> = {
   },
 }
 
-export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'unity', description: 'Unity ランチャーのパネルを開く' })
-    void $.ui.open({ id: PANE, title: TITLE })
-
-    return next(e)
-  })
-
+export const registerLauncher = (on: Parameters<Register>[0]) => {
+  // 起動時の登録は register.tsx の session.start が行う（同じイベントは 1 回しか登録できない）
   on('command.run', { command: 'unity' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await $.ui.open({ id: LAUNCHER_PANE, title: LAUNCHER_TITLE })
 
     return { text: 'Unity ランチャーを開きました。' }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane', requestId: LAUNCHER_PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const now = await read($, status)
 

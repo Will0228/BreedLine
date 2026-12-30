@@ -11,6 +11,7 @@ import type {
   UnityAction,
   WorktreeRow,
 } from '../types'
+import { LAUNCHER_PANE, LAUNCHER_TITLE, registerLauncher } from './launcher'
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
@@ -114,23 +115,108 @@ const UNITY_COMMANDS: Record<UnityCommand, { argv: (path: string) => string[]; r
   },
 }
 
+const TRANSLATE_PROMPT = `次の Unity CLI のエラーメッセージを、自然な日本語に翻訳してください。
+- コマンド名・オプション名（--xxx）・ファイルパス・製品名は原文のまま残す
+- 説明や前置きは書かず、訳文だけを 1 段落で返す`
+
+// CLI の表示言語を日本語にしても引数のエラーなどは英語のままなので、ここで訳す。
+// 訳せなかったときは原文を返し、エラーの中身が失われないようにする
+async function toJapanese($: EngineInterface, message: string) {
+  try {
+    const answer = await $.model.complete({
+      model: 'haiku',
+      prompt: `${TRANSLATE_PROMPT}\n\n${message}`,
+      maxTokens: 500,
+      timeoutMs: 20_000,
+    })
+
+    return (answer.isAnswered && answer.text.trim()) || message
+  } catch {
+    return message
+  }
+}
+
+// 指定した PID のアプリを前面に出す（macOS）。権限の許可ダイアログが出ない方法を使う
+const ACTIVATE_SCRIPT = `function run(argv) {
+  ObjC.import('AppKit')
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
+  const options = $.NSApplicationActivateAllWindows | $.NSApplicationActivateIgnoringOtherApps
+  if (app.isNil() || !app.activateWithOptions(options)) {
+    throw new Error('Unity を前面に表示できません')
+  }
+}`
+
+type Editor = { pid: string; app: string; projectPath: string }
+
+// 起動中の Unity エディタを、プロセスの引数の -projectPath から調べる（macOS）。
+// -batchMode のプロセス（アセットの取り込み用など）は画面が無いので除く。
+// ps が使えない環境では空を返し、今まで通り起動を指示する
+async function listEditors($: EngineInterface): Promise<Editor[]> {
+  try {
+    const ran = await $.process.run(['ps', '-axww', '-o', 'pid=,command='])
+
+    return ran.stdout.split('\n').flatMap(line => {
+      const found = /^\s*(\d+)\s+(\/.*?\.app)\/Contents\/MacOS\/Unity\s+(.*)$/.exec(line)
+      const [, pid = '', app = '', args = ''] = found ?? []
+      // パスに空白があっても取れるように、次の「 -オプション」の手前までを読む
+      const projectPath = /(?:^|\s)-projectpath\s+(.*?)(?=\s+-[a-z]|\s*$)/i.exec(args)?.[1]
+
+      return projectPath && !/(?:^|\s)-batchmode(?:\s|$)/i.test(args) ? [{ pid, app, projectPath }] : []
+    })
+  } catch {
+    return []
+  }
+}
+
+// そのワークツリーの Unity が起動していれば、起動の代わりに前面に表示する操作を返す
+async function findShowAction($: EngineInterface, path: string) {
+  const editors = await listEditors($)
+  const editor = editors.find(e => normalize(e.projectPath) === normalize(path))
+  if (!editor) {
+    return undefined
+  }
+
+  return {
+    // 1 つだけなら open で Dock のアイコンを押したのと同じになる（最小化した画面も戻る）。
+    // 複数あると open はどれが出るか選べないので、PID で指定する
+    argv: editors.length === 1 ? ['open', editor.app] : ['osascript', '-l', 'JavaScript', '-e', ACTIVATE_SCRIPT, editor.pid],
+    running: '表示中…',
+    done: '表示しました',
+    failed: '表示できませんでした',
+  }
+}
+
 async function runUnity($: EngineInterface, command: UnityCommand, path: string) {
   if ((await read($, actions))[path]?.isBusy) {
     return
   }
   const set = (action: UnityAction) => update($, actions, old => ({ ...old, [path]: action }))
-  const { argv, running, done, failed } = UNITY_COMMANDS[command]
+  await set({ text: '確認中…', isError: false, isBusy: true })
+  const show = command === 'open' ? await findShowAction($, path) : undefined
+  const { running, done, failed } = show ?? UNITY_COMMANDS[command]
+  const argv = show?.argv ?? UNITY_COMMANDS[command].argv(path)
   await set({ text: running, isError: false, isBusy: true })
 
   let detail = ''
   let isError = false
   try {
-    const ran = await $.process.run(argv(path), { timeoutMs: 60_000 })
+    const ran = await $.process.run(argv, { timeoutMs: 60_000 })
     isError = ran.exitCode !== 0
-    detail = (ran.stderr || ran.stdout).trim().split(/\r?\n/).slice(-3).join(' ')
+    // 「Agent skill: …」は CLI が AI 向けに添える案内で、エラーの内容ではない
+    detail = (ran.stderr || ran.stdout)
+      .trim()
+      .split(/\r?\n/)
+      .filter(line => !line.startsWith('Agent skill:'))
+      .slice(-3)
+      .join(' ')
   } catch (error) {
     isError = true
     detail = String(error)
+  }
+
+  if (isError && detail) {
+    await set({ text: 'エラーを翻訳中…', isError: false, isBusy: true })
+    detail = await toJapanese($, detail)
   }
 
   await set({ text: isError ? `${failed}: ${detail}` : done, isError, isBusy: false })
@@ -449,7 +535,13 @@ const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
 }
 
 export const register: Register = on => {
+  registerLauncher(on)
+
   on('session.start', async ($, e, next) => {
+    // 先に開いて、タブが「Unity ランチャー」「ワークツリー一覧」の順に並ぶようにする
+    await $.command.register({ name: 'unity', description: 'Unity ランチャーのパネルを開く' })
+    void $.ui.open({ id: LAUNCHER_PANE, title: LAUNCHER_TITLE })
+
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
@@ -764,13 +856,18 @@ export const register: Register = on => {
                       {view === 'unity' && (
                         <Box flexDirection="column" alignItems="flex-start">
                           <Button key={`open:${row.path}`} onPress={() => runUnity($, 'open', row.path)}>
-                            Unityを起動する
+                            Unityを起動する もしくは Unityを表示する
                           </Button>
                           <Button key={`close:${row.path}`} onPress={() => runUnity($, 'close', row.path)}>
                             Unityを閉じる
                           </Button>
                           {result && (
-                            <Text color={result.isError ? 'error' : undefined} dimColor={!result.isError} wrap="truncate-end">
+                            <Text
+                              color={result.isError ? 'error' : undefined}
+                              dimColor={!result.isError}
+                              wrap={result.isError ? 'wrap' : 'truncate-end'}
+                              maxLines={Math.max(2, cellHeight - 8)}
+                            >
                               {result.text}
                             </Text>
                           )}

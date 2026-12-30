@@ -41,6 +41,9 @@ export type UnityAction = { text: string; isError: boolean; isBusy: boolean }
 // 「変更差分を要約させる」ボタンで作った要約
 export type DiffSummary = { text: string; isError: boolean; isBusy: boolean; diffKey?: string }
 
+// Unity ランチャーの状態表示
+export type LauncherStatus = { text: string; isError: boolean; isBusy: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     // views はワークツリーのパスごとに選んだ項目（未選択は 'all'）
@@ -61,6 +64,7 @@ declare module 'claude-code' {
       blink: boolean
       // 一覧を自動で更新する間隔（ミリ秒）。0 は自動更新しない
       refreshMs: number
+      launcherStatus: Shaped<LauncherStatus>
     }
   }
 }
