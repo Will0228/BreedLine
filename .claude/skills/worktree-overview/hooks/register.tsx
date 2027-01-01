@@ -11,6 +11,7 @@ import type {
   UnityAction,
   WorktreeRow,
 } from '../types'
+import { ILLUSTRATION_PANE, ILLUSTRATION_TITLE, PUBLISH_MS, publishCanvas, registerIllustration, resumeIllustration } from './illustration'
 import { LAUNCHER_PANE, LAUNCHER_TITLE, registerLauncher } from './launcher'
 
 const PANE = 'worktree-overview'
@@ -536,14 +537,22 @@ const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
 
 export const register: Register = on => {
   registerLauncher(on)
+  registerIllustration(on)
 
   on('session.start', async ($, e, next) => {
-    // 先に開いて、タブが「Unity ランチャー」「ワークツリー一覧」の順に並ぶようにする
+    // 先に開いて、タブが「Unity ランチャー」「ワークツリー一覧」「イラスト作成」の順に並ぶようにする
     await $.command.register({ name: 'unity', description: 'Unity ランチャーのパネルを開く' })
     void $.ui.open({ id: LAUNCHER_PANE, title: LAUNCHER_TITLE })
 
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
+
+    await $.command.register({ name: 'illustration', description: 'イラスト作成のパネルを開く' })
+    await resumeIllustration($)
+    await publishCanvas($)
+    $.clock.every(PUBLISH_MS, () => void publishCanvas($))
+    void $.ui.open({ id: ILLUSTRATION_PANE, title: ILLUSTRATION_TITLE })
+
     void refresh($)
     const saved = await $.store.get(REFRESH_KEY)
     const ms = INTERVALS.some(i => i.ms === saved) ? (saved as number) : DEFAULT_REFRESH_MS
@@ -856,7 +865,7 @@ export const register: Register = on => {
                       {view === 'unity' && (
                         <Box flexDirection="column" alignItems="flex-start">
                           <Button key={`open:${row.path}`} onPress={() => runUnity($, 'open', row.path)}>
-                            Unityを起動する もしくは Unityを表示する
+                            Unityを起動する もしくは 表示する
                           </Button>
                           <Button key={`close:${row.path}`} onPress={() => runUnity($, 'close', row.path)}>
                             Unityを閉じる

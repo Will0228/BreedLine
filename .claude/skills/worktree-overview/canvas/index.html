@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>イラスト作成</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; padding: 16px; box-sizing: border-box; height: 100vh; display: flex; flex-direction: column;
+    gap: 8px; background: #f5f5f5; color: #404040; font: 14px/1.5 system-ui, sans-serif; }
+  #board { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 2px solid #757575; background: #fff; }
+  #bar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 2px solid #757575; }
+  #tools { display: flex; gap: 12px; margin-right: auto; }
+  #publish { padding: 8px 16px; font: inherit; border: 1px solid #757575; border-radius: 6px; background: #eee; cursor: pointer; }
+  #publish:hover { background: #e0e0e0; }
+  #tools button { display: block; padding: 4px; border: 2px solid transparent; border-radius: 8px; background: none; cursor: pointer; }
+  #tools button:hover { background: #eee; }
+  #tools button[aria-pressed="true"] { border-color: #1a73e8; background: #e8f0fe; }
+  #tools svg { display: block; width: 40px; height: 40px; }
+  #stage { flex: 1; min-height: 0; background: #e4e4e4; }
+  #canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
+  .shape { fill: #eee; stroke: #595959; stroke-width: 2; }
+  #canvas .shape { cursor: grab; }
+  body.moving #canvas, body.moving #canvas .shape { cursor: grabbing; }
+  body.drawing #canvas, body.drawing #canvas .shape { cursor: crosshair; }
+  body.offline #board { opacity: .5; pointer-events: none; }
+  #status { margin: 0; }
+  body.offline #status { color: #b00020; }
+</style>
+</head>
+<body>
+<p id="status" role="status">接続しています…</p>
+<div id="board">
+  <div id="bar">
+    <div id="tools"></div>
+    <span id="published" role="status"></span>
+    <button id="publish" type="button">表示を更新</button>
+  </div>
+  <div id="stage"><svg id="canvas"></svg></div>
+</div>
+<script>
+const byId = id => document.getElementById(id)
+const canvas = byId('canvas')
+const GUIDE = '上の図形をクリックして選び、キャンバスの上で押したまま動かすと、その大きさで描けます。Shift キーを押しながら動かすと縦横が同じ大きさになります（Esc で取り消し）。描いた図形は、図形を選んでいないときに押したまま動かすと移動できます。VS Code には、右の「表示を更新」を押すか 5 分ごとに反映されます。'
+
+// プラグインから届く { width, height, edge, minSize, tools, items, shownAt }
+let state = null
+// 選択中の図形の種類。null なら、置いた図形を動かせる状態
+let tool = null
+// 押している間の操作。
+// 描画: { kind: 'draw', from, to, isSquare }、移動: { kind: 'move', item, from, to }（from, to はキャンバスの座標）
+let drag = null
+// 描き終えて、プラグインから新しい一覧が届くのを待っている図形
+let pending = null
+
+const draw = ({ id, shape, x, y, w, h }) => {
+  const values = { w, h, l: -w / 2, t: -h / 2, r: w / 2, b: h / 2 }
+  const markup = state.tools.find(one => one.shape === shape).markup.replace(/\{(\w)\}/g, (_, key) => values[key])
+
+  return `<g class="shape" data-id="${id ?? ''}" transform="translate(${x} ${y})">${markup}</g>`
+}
+
+// 画面上の位置を、キャンバスの座標にする
+const toCanvas = event => new DOMPoint(event.clientX, event.clientY).matrixTransform(canvas.getScreenCTM().inverse())
+const isInside = ({ x, y }) => x >= 0 && y >= 0 && x <= state.width && y <= state.height
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
+// 大きさ size の図形の中心を、キャンバスに収まる位置にする
+const clampCenter = (value, size, max) => clamp(value, state.edge + size / 2, max - state.edge - size / 2)
+
+// 押し始めた角と今の位置から、描く図形を決める。動かした距離が短すぎれば null
+const drawnItem = ({ from, to, isSquare }) => {
+  const { width, height, edge, minSize } = state
+  const x0 = clamp(from.x, edge, width - edge)
+  const y0 = clamp(from.y, edge, height - edge)
+  let dx = clamp(to.x, edge, width - edge) - x0
+  let dy = clamp(to.y, edge, height - edge) - y0
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < minSize) return null
+  if (isSquare) {
+    // 長いほうに合わせる。キャンバスの端に当たったら、そこで両方とも止める
+    const roomX = dx < 0 ? x0 - edge : width - edge - x0
+    const roomY = dy < 0 ? y0 - edge : height - edge - y0
+    const side = Math.min(Math.max(Math.abs(dx), Math.abs(dy)), roomX, roomY)
+    dx = dx < 0 ? -side : side
+    dy = dy < 0 ? -side : side
+  }
+  const w = Math.max(minSize, Math.round(Math.abs(dx)))
+  const h = Math.max(minSize, Math.round(Math.abs(dy)))
+
+  return { shape: tool, x: clampCenter(x0 + dx / 2, w, width), y: clampCenter(y0 + dy / 2, h, height), w, h }
+}
+
+const movedItem = ({ item, from, to }) => ({
+  ...item,
+  x: clampCenter(item.x + to.x - from.x, item.w, state.width),
+  y: clampCenter(item.y + to.y - from.y, item.h, state.height),
+})
+
+const render = () => {
+  byId('published').textContent = state.shownAt ? `最終反映 ${new Date(state.shownAt).toLocaleTimeString('ja-JP')}` : ''
+  document.body.classList.toggle('drawing', tool !== null)
+  document.body.classList.toggle('moving', drag?.kind === 'move')
+  for (const button of byId('tools').children) {
+    button.setAttribute('aria-pressed', String(button.dataset.shape === tool))
+  }
+  const shapes = state.items.map(item => (drag?.kind === 'move' && drag.item.id === item.id ? movedItem(drag) : item))
+  const drawing = drag?.kind === 'draw' ? drawnItem(drag) : null
+  canvas.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`)
+  canvas.innerHTML =
+    `<rect width="${state.width}" height="${state.height}" fill="#fff"/>` +
+    [...shapes, pending, drawing].filter(Boolean).map(draw).join('')
+}
+
+const selectTool = shape => {
+  tool = shape
+  drag = null
+  render()
+}
+
+const renderTools = () => {
+  byId('tools').innerHTML = state.tools.map(({ shape, name }) =>
+    `<button type="button" data-shape="${shape}" aria-label="${name}" title="${name}">` +
+    `<svg viewBox="-46 -46 92 92" aria-hidden="true">${draw({ shape, x: 0, y: 0, w: 84, h: 84 })}</svg></button>`).join('')
+  for (const button of byId('tools').children) {
+    // 選択中の図形をもう一度押すと、選択をやめる
+    button.onclick = () => selectTool(button.dataset.shape === tool ? null : button.dataset.shape)
+  }
+}
+
+canvas.onpointerdown = event => {
+  if (!state || event.button !== 0 || drag) return
+  const point = toCanvas(event)
+  const common = { pointerId: event.pointerId, from: point, to: point }
+  if (tool !== null) {
+    // 描画中は、置いてある図形の上からでも描き始められる
+    if (!isInside(point)) return
+    drag = { ...common, kind: 'draw', isSquare: event.shiftKey }
+  } else {
+    const id = event.target.closest('.shape')?.dataset.id
+    const item = id && state.items.find(one => String(one.id) === id)
+    if (!item) return
+    drag = { ...common, kind: 'move', item }
+  }
+  // タッチでは押した要素が描き直しで消えてもよいように、捕捉を外す
+  if (event.target.hasPointerCapture(event.pointerId)) event.target.releasePointerCapture(event.pointerId)
+  render()
+}
+
+const move = event => {
+  if (!drag || event.pointerId !== drag.pointerId) return
+  drag.to = toCanvas(event)
+  drag.isSquare = event.shiftKey
+  render()
+}
+
+const finish = event => {
+  if (!drag || event.pointerId !== drag.pointerId) return
+  // 窓の外で離すと途中の移動が届かないことがあるので、離した位置で確定する
+  move(event)
+  const done = drag
+  drag = null
+  if (done.kind === 'move') {
+    const { id, x, y } = movedItem(done)
+    const item = state.items.find(one => one.id === id)
+    if (item && (item.x !== x || item.y !== y)) {
+      Object.assign(item, { x, y })
+      send({ type: 'move', id, x, y })
+    }
+  } else {
+    // 押しただけのときは何も描かず、選択したままにする
+    const item = drawnItem(done)
+    if (item) {
+      pending = item
+      tool = null
+      send({ type: 'add', ...item })
+    }
+  }
+  render()
+}
+
+const cancel = event => {
+  if (!drag || event.pointerId !== drag.pointerId) return
+  drag = null
+  render()
+}
+
+// マウスを止めたまま Shift を押したり離したりしたときも、すぐに形を変える
+const onKey = event => {
+  if (event.key === 'Shift' && drag?.kind === 'draw') {
+    drag.isSquare = event.type === 'keydown'
+    render()
+  } else if (event.key === 'Escape' && event.type === 'keydown' && state) {
+    // 操作の途中ならそれだけをやめ、そうでなければ図形の選択をやめる
+    if (drag) {
+      drag = null
+      render()
+    } else {
+      selectTool(null)
+    }
+  }
+}
+
+const setOnline = isOnline => {
+  document.body.classList.toggle('offline', !isOnline)
+  byId('status').textContent = isOnline
+    ? GUIDE
+    : 'VS Code との接続が切れました。VS Code の「イラスト作成」タブの「ブラウザで配置する」から開き直してください。'
+}
+
+const send = op =>
+  fetch('op', { method: 'POST', body: JSON.stringify(op) }).then(
+    response => setOnline(response.ok),
+    () => setOnline(false),
+  )
+
+byId('publish').onclick = () => send({ type: 'publish' })
+addEventListener('pointermove', move)
+addEventListener('pointerup', finish)
+addEventListener('pointercancel', cancel)
+addEventListener('keydown', onKey)
+addEventListener('keyup', onKey)
+
+const events = new EventSource('events')
+events.onmessage = event => {
+  const next = JSON.parse(event.data)
+  if (!next) return
+  const isFirst = !state
+  state = next
+  pending = null
+  setOnline(true)
+  if (isFirst) {
+    renderTools()
+    // VS Code のパネルで図形を押して開いたときは、その図形を選んだ状態で始める
+    const shape = location.hash.slice(1)
+    if (state.tools.some(one => one.shape === shape)) tool = shape
+    history.replaceState(null, '', location.pathname)
+  }
+  render()
+}
+events.onerror = () => setOnline(false)
+</script>
+</body>
+</html>

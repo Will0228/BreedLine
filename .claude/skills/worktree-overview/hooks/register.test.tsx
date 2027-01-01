@@ -266,15 +266,15 @@ test('更新間隔を選ぶと、その間隔で更新し直して覚えてお�
 
     // 選ぶと、その間隔でタイマーをかけ直して $.store に残す
     periods.length = 0
-    await ui.select({ key: 'interval', value: '300000' })
-    expect(periods).toContain(300_000)
-    expect(store.get('settings:refreshMs')).toBe(300_000)
-    expect((await ui.find({ key: 'interval' }))?.props.value).toBe('300000')
+    await ui.select({ key: 'interval', value: '600000' })
+    expect(periods).toContain(600_000)
+    expect(store.get('settings:refreshMs')).toBe(600_000)
+    expect((await ui.find({ key: 'interval' }))?.props.value).toBe('600000')
 
     // 「自動更新しない」はタイマーをかけない
     periods.length = 0
     await ui.select({ key: 'interval', value: '0' })
-    expect(periods.filter(ms => ms === 0 || ms === 300_000)).toEqual([])
+    expect(periods.filter(ms => ms === 0 || ms === 600_000)).toEqual([])
     expect(store.get('settings:refreshMs')).toBe(0)
 
     await ui.select({ key: 'interval', value: '30000' })
@@ -393,7 +393,7 @@ test('起動済みのワークツリーは、起動せずにその Unity を前�
   await ui.press({ key: 'refresh' })
   await ui.press({ key: 'unity:/w/My Game' })
   await ui.press({ key: 'unity:/w/C' })
-  expect((await ui.find({ key: 'open:/w/C' }))?.text).toBe('Unityを起動する もしくは Unityを表示する')
+  expect((await ui.find({ key: 'open:/w/C' }))?.text).toBe('Unityを起動する もしくは 表示する')
 
   // Unity が 1 つだけなら open
   await ui.press({ key: 'open:/w/My Game' })
@@ -409,4 +409,127 @@ test('起動済みのワークツリーは、起動せずにその Unity を前�
   await ui.press({ key: 'open:/w/C' })
   expect(commands.at(-1)?.join(' ')).toBe('unity open /w/C --non-interactive --no-banner')
   await ui.unmount()
+})
+
+test('イラスト作成: 図形のボタンで描ける状態のページを開き、描いた内容はページのボタンか5分ごとにキャンバスへ反映する', async ($, on) => {
+  const opened: string[] = []
+  on('command.register', () => ({ value: { command: 'illustration' } }))
+  on('ui.open', (_, e) => {
+    opened.push(e.title ?? '')
+
+    return { value: { isPlaced: true } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on)
+  on('session.id', () => ({ value: 'self' }))
+  on('fs.list', () => ({ deny: 'ENOENT' }))
+  mock.env(on, { HOME: '/Users/me' })
+  mock.store(on, {})
+  on('process.run', () => ok(''))
+
+  // ブラウザのページを配る子プロセスの代わり。emit した文字列を標準出力として渡す
+  const argv: string[][] = []
+  const sent: { canvas?: { items: unknown[]; shownAt: number }; open?: true; shape?: string }[] = []
+  const pieces: unknown[] = []
+  const emit = (piece: unknown) => pieces.push(piece)
+  const say = (text: string) => emit({ stream: 'stdout', text })
+  on('process.open', (_, e) => {
+    argv.push([...e.argv])
+
+    return { value: {} }
+  })
+  on('process.send', (_, e) => {
+    sent.push(JSON.parse(e.text))
+
+    return { value: undefined }
+  })
+  on('process.read', async () => {
+    while (pieces.length === 0) {
+      await clock.sleep(10_000)
+    }
+
+    return { value: pieces.shift() as never }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  expect(opened).toEqual(['Unity ランチャー', 'ワークツリー一覧', 'イラスト作成'])
+
+  const pane = { ...PANE, requestId: 'illustration', props: { ...PANE.props, title: 'イラスト作成' } }
+  const ui = await $.ui.mount({ ...pane, surface: 'vscode' })
+  // 溜めた出力を、子プロセスの代わりが読み終えるまで時計を進める
+  const settle = () => clock.advance(10_000)
+  const source = async () => String((await ui.find({ type: 'Svg' }))?.props.source)
+  expect((await ui.find({ type: 'Svg' }))?.props.alt).toBe('空のキャンバス')
+
+  // パネルのボタンは図形を載せず、その図形を選んだ状態でページを開く
+  await ui.press({ key: 'circle' })
+  expect(argv.length).toBe(1)
+  expect(argv[0]?.at(-1)).toContain('/canvas/server.py')
+  expect(sent[0]?.canvas?.items).toEqual([])
+  expect(sent[1]).toEqual({ open: true, shape: 'circle' })
+  expect((await ui.find({ type: 'Svg' }))?.props.alt).toBe('空のキャンバス')
+  say('{"url": "http://127.0.0.1:1/x/"}\n')
+  await settle()
+  expect((await ui.find({ type: 'Text', text: /編集中/ }))?.text).toContain('http://127.0.0.1:1/x/')
+
+  // ページでの操作は、途中で切れて届いてもキャンバスに出て、ページへも送り返す
+  say('{"op": {"type": "add", "shape": "circle", "x": 62, "y": 62, "w": 84, "h": 40}}\n')
+  say('{"op": {"type": "add", "shape": "square", "x": 186, "y": 62, "w": 80, "h": 80}}\n')
+  say('{"op": {"type": "add", "shape": "triangle", "x": 700')
+  say('.4, "y": 400, "w": 101, "h": 50}}\n{"op": {"type": "move", "id": 1, "x": 900, "y": -50}}\n')
+  await settle()
+  expect(sent.at(-1)?.canvas?.items).toEqual([
+    { id: 1, shape: 'circle', x: 900, y: 22, w: 84, h: 40 },
+    { id: 2, shape: 'square', x: 186, y: 62, w: 80, h: 80 },
+    { id: 3, shape: 'triangle', x: 700.5, y: 400, w: 101, h: 50 },
+  ])
+  expect(await source()).not.toContain('<path')
+  // 反映のボタンはページ側にだけある
+  expect(await ui.find({ key: 'publish' })).toBeUndefined()
+  const shownBefore = sent.at(-1)?.canvas?.shownAt ?? 0
+  say('{"op": {"type": "publish"}}\n')
+  await settle()
+  expect(await source()).toContain('translate(700.5 400)"><path d="M0 -25L50.5 25H-50.5Z"')
+  // ページには反映した時刻を返す
+  expect(sent.at(-1)?.canvas?.shownAt).toBeGreaterThan(shownBefore)
+  expect(await source()).toContain('translate(900 22)"><ellipse rx="42" ry="20"')
+  expect(sent.at(-1)?.canvas?.items.length).toBe(3)
+
+  // 形の合わない操作は無視する
+  const before = await source()
+  say('{"op": {"type": "add", "shape": "<script>", "x": 1, "y": 1}}\n{"op": {"type": "add", "shape": "circle", "x": 1, "y": 1}}\n{"op": null}\n{"op": {"type": "move", "id": 1, "x": "1", "y": 1}}\n')
+  await settle()
+  say('{"op": {"type": "publish"}}\n')
+  await settle()
+  expect(await source()).toBe(before)
+
+  // ボタンを押さなくても、5 分たつと反映する
+  say('{"op": {"type": "move", "id": 2, "x": 500, "y": 500}}\n')
+  await settle()
+  expect(await source()).toBe(before)
+  await clock.advance(5 * 60_000)
+  expect(await source()).toContain('translate(500 500)"><rect')
+  const after = await source()
+
+  // 開いている間は、子プロセスを増やさずにブラウザだけ開き直す
+  await ui.press({ key: 'browser' })
+  expect(argv.length).toBe(1)
+  expect(sent.at(-1)).toEqual({ open: true })
+
+  // 子プロセスが落ちたら理由を出し、もう一度開ける。図形は残る
+  emit({ stream: 'stderr', text: 'Traceback\nOSError: だめ\n' })
+  emit({ exit: { code: 1, signal: null } })
+  await settle()
+  expect((await ui.find({ type: 'Text', text: /開けませんでした/ }))?.text).toContain('OSError: だめ')
+  expect(await source()).toBe(after)
+  await ui.press({ key: 'browser' })
+  expect(argv.length).toBe(2)
+  emit({ exit: { code: 0, signal: null } })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /編集中/ })).toBeUndefined()
+  await ui.unmount()
+
+  const term = await $.ui.mount({ ...pane, surface: 'terminal' })
+  expect((await term.find({ type: 'Text', text: /キャンバス/ }))?.text).toBe('キャンバス: 丸、四角、三角')
+  await term.unmount()
 })
