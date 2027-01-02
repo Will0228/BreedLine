@@ -10,9 +10,12 @@ argument-hint: "[マージ先ブランチ（省略時はリポジトリの既定
 
 ## 1. 状態と差分を確認する
 
+最初に `gh auth status` を実行する。`gh` が無い、または未ログインなら、push せずに止まり、`gh` の導入と `gh auth login` を案内する。ブラウザの自動操作で代わりに作成しない。
+
 ```bash
 git status -sb
 git fetch origin
+gh pr list --head <branch> --state open --json url   # すでに開いている PR の確認
 git symbolic-ref --short refs/remotes/origin/HEAD   # 既定ブランチ（例: origin/main）
 git log --oneline origin/<base>..HEAD
 git diff --stat origin/<base>...HEAD
@@ -66,43 +69,55 @@ git diff origin/<base>...HEAD
 - 差分から読み取れない理由や、実施していない動作確認を書かない。
 - 署名行を付ける指示が別にある場合は、本文の末尾に付ける。
 
-## 4. push して PR を作成する
+## 4. 公開する前に確認する
 
-本文は一時ディレクトリのファイルに書き出してから渡す（引用符や改行の崩れを防ぐため）。
+push した時点で内容は GitHub に残り、後から消しても履歴や他の人の手元に残りうる。push の前に次の 2 つを行う。
+
+**秘密情報の確認**: PR に含まれる全コミットの追加行とファイル名を調べる。途中のコミットで消した内容も push されるため、最終的な差分だけで判断しない。次のコマンドは、値を表示せずに該当箇所だけを出す。
+
+```bash
+git log -p --no-color --format='commit %h' origin/<base>..HEAD | python3 -c '
+import re, sys
+rules = {
+    "秘密鍵": r"-----BEGIN [A-Z ]*PRIVATE KEY",
+    "トークン": r"gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,}",
+    "パスワードなどの代入": r"(?i)(password|passwd|secret|api_?key|access_?token)\w*[\"\x27]?\s*[:=]\s*[\"\x27][^\"\x27\s]{8,}",
+}
+commit = path = ""
+for line in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n"):
+    if line.startswith("commit "): commit = line[7:]
+    elif line.startswith("+++ "):
+        path = line[6:]
+        if re.search(r"(^|/)\.env|\.(pem|p12|pfx|key|keystore|jks|mobileprovision)$|credentials", path): print(commit, path, "ファイル名")
+    elif line.startswith("+"):
+        for name, rule in rules.items():
+            if re.search(rule, line): print(commit, path, name)
+'
+```
+
+- 該当があれば中身を見て判断する。本物の可能性があれば push せずに止まり、場所だけを伝える（値は書かない）。
+- 何も出なくても、安全が保証されるわけではない。個人情報や社外秘の内容が無いかは、差分を読んで判断する。
+
+**ユーザーの確認**: 次を見せて、push と PR の作成をしてよいか尋ね、返事を待つ。
+
+- マージ先とブランチ、リポジトリの公開範囲（`gh repo view --json visibility`）
+- タイトルと本文
+- 含まれるコミットと変更ファイル
+- 秘密情報の確認結果
+
+## 5. push して PR を作成する
+
+承認された内容のまま実行する。確認後にコミットや文面が変わったら、もう一度確認する。本文は一時ディレクトリのファイルに書き出してから渡す（引用符や改行の崩れを防ぐため）。
 
 ```bash
 git push -u origin HEAD
-```
-
-force push はしない。push が拒否されたら、理由を伝えて止まる。
-
-**`gh` が使える場合**（`gh auth status` が成功する）:
-
-```bash
-gh pr list --head <branch> --state open --json url   # 既存 PR の確認
 gh pr create --base <base> --head <branch> --title '<タイトル>' --body-file <本文ファイル>
 ```
 
-`<base>` は `origin/` を除いた名前にする。
+- `<base>` は `origin/` を除いた名前にする。
+- force push はしない。push が拒否されたら、理由を伝えて止まる。
+- マージはしない。
 
-**`gh` がない、または未ログインの場合**: 勝手にインストールやログインをせず、Chrome で作成画面を開いて「Create pull request」を押すところまで行う。PR の作成を頼まれた時点で、押すことも依頼に含まれている。スクリプトはこの Skill のフォルダにある。
-
-```bash
-python3 <この Skill のフォルダ>/scripts/create_pr_in_chrome.py '<owner>/<repo>' '<base>' '<branch>' '<タイトル>' '<本文ファイル>'
-```
-
-`<owner>/<repo>` は `git remote get-url origin` から取る。最大で 1 分ほどかかる。結果は終了コードで見分ける。
-
-| 終了コード | 状態 | 対応 |
-| --- | --- | --- |
-| 0 | 作成した | 最後の行の PR の URL を報告する |
-| 2 | 同じブランチの PR がすでに開いている | 新しく作らず、その URL を伝える |
-| 3 | 押していない（作成画面は開いたまま） | 表示された理由と対処を伝える。その画面で「Create pull request」を押しても作成できることも伝える |
-| 4 | 押したが、作成を確認できない | 二重に作らないよう再実行せず、Chrome の画面を見てもらう |
-
-- 0 以外のときは、作成済みと報告しない。
-- Chrome の設定 [表示] > [デベロッパー] > [Apple Events からの JavaScript を許可] がオンである必要がある。オフなら 3 で止まる。この設定はユーザーに変えてもらい、代わりに変更しない。
-
-## 5. 報告する
+## 6. 報告する
 
 PR の URL（作成できなかった場合はその理由と、必要な操作）、タイトル、未コミットのまま残っている変更があればその旨を短く伝える。
