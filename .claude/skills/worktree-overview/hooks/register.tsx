@@ -11,10 +11,16 @@ import type {
   UnityAction,
   WorktreeRow,
 } from '../types'
+import { COMPOSER_PANE, COMPOSER_TITLE, registerComposer, startComposer } from './composer'
 import { ILLUSTRATION_PANE, ILLUSTRATION_TITLE, PUBLISH_MS, publishCanvas, registerIllustration, resumeIllustration } from './illustration'
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
+const PANE_TABS = [
+  { id: PANE, title: TITLE },
+  { id: ILLUSTRATION_PANE, title: ILLUSTRATION_TITLE },
+  { id: COMPOSER_PANE, title: COMPOSER_TITLE },
+]
 // 一覧を自動で更新する間隔の候補。0 は自動更新しない
 const INTERVALS: { ms: number; label: string }[] = [
   { ms: 10_000, label: '10秒ごと' },
@@ -536,9 +542,11 @@ const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
 
 export const register: Register = on => {
   registerIllustration(on)
+  registerComposer(on)
 
   on('session.start', async ($, e, next) => {
-    // 開いた順にタブが「ワークツリー一覧」「イラスト作成」と並ぶ
+    // 開いた順にタブが「ワークツリー一覧」「イラスト作成」「文作成」と並ぶ。
+    // VS Code は、表示中のパネルと別のプラグインのタブに「○○ plugin」と付けるので、パネルはすべてこのプラグインに置く
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -547,6 +555,8 @@ export const register: Register = on => {
     await publishCanvas($)
     $.clock.every(PUBLISH_MS, () => void publishCanvas($))
     void $.ui.open({ id: ILLUSTRATION_PANE, title: ILLUSTRATION_TITLE })
+
+    await startComposer($)
 
     void refresh($)
     const saved = await $.store.get(REFRESH_KEY)
@@ -655,6 +665,31 @@ export const register: Register = on => {
     return { text: 'ワークツリー一覧を開きました。' }
   })
 
+  on('ui.render', { plugin: 'worktree-overview', component: 'paneTabs' }, ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    // 開いているパネルを open し直しても前面に出ないので、閉じてから開く
+    const show = async (id: string, title: string) => {
+      await $.ui.close({ id })
+      await $.ui.open({ id, title })
+    }
+
+    return (
+      <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+        {PANE_TABS.map(({ id, title }) =>
+          id === e.props.current ? (
+            <Box key={`pane-tab:${id}`} borderStyle="round" borderColor="suggestion" paddingX={1}>
+              <Text bold>{title}</Text>
+            </Box>
+          ) : (
+            <Button key={`pane-tab:${id}`} dimColor onPress={() => show(id, title)}>
+              {title}
+            </Button>
+          ),
+        )}
+      </Box>
+    )
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Select, Text } = $.ui.resolve(e)
     const now = await read($, overview)
@@ -677,12 +712,17 @@ export const register: Register = on => {
     // ピクセルに置き換えないので、固定値だとマスが重なる。
     // 横は「幅 0 から均等に伸びる」、縦は段ごとに均等に伸ばして分ける
     const bodyRows = e.props.scroll.bodyRows
-    const listRows = bodyRows - 2 - (now.error ? 1 : 0)
+    // 引いているのは、タブ・更新・凡例の 3 行と、エラーの行
+    const listRows = bodyRows - 3 - (now.error ? 1 : 0)
     const grid = gridOf(now.rows.length)
     const cellHeight = Math.max(MIN_ROW_HEIGHT, Math.floor(listRows / grid.rows))
 
     return (
       <Box flexDirection="column" minHeight={bodyRows}>
+        {/* ヘッダーのタブは VS Code 側が右半分に置き、幅が狭いと隠れる。位置を変えられないので、本文の左上にも並べる */}
+        <Box key="pane-tabs" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={0}>
+          {await $.ui.render({ plugin: 'worktree-overview', component: 'paneTabs', props: { current: PANE } })}
+        </Box>
         <Box gap="sm">
           <Text dimColor>{now.updatedAt ? `更新 ${now.updatedAt}` : '読み込み中…'}</Text>
           {/* VS Code では <select> になり、押すとその真下に一覧の上へ重なる縦のリストが開く。

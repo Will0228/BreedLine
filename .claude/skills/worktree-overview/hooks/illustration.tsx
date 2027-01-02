@@ -227,6 +227,10 @@ export const registerIllustration = (on: Parameters<Register>[0]) => {
 
     return (
       <Box flexDirection="column" gap="sm">
+        {/* ヘッダーのタブは VS Code 側が右半分に置き、幅が狭いと隠れる。位置を変えられないので、本文の左上にも並べる */}
+        <Box key="pane-tabs" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={0}>
+          {await $.ui.render({ plugin: 'worktree-overview', component: 'paneTabs', props: { current: ILLUSTRATION_PANE } })}
+        </Box>
         <Box gap="sm">
           {TOOLS.map(tool => (
             <Button key={tool.shape} onPress={() => openEditor($, tool.shape)}>

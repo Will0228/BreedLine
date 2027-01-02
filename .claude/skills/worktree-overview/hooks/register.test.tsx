@@ -452,7 +452,7 @@ test('イラスト作成: 図形のボタンで描ける状態のページを開
   })
 
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
-  expect(opened).toEqual(['ワークツリー一覧', 'イラスト作成'])
+  expect(opened).toEqual(['ワークツリー一覧', 'イラスト作成', '文作成'])
 
   const pane = { ...PANE, requestId: 'illustration', props: { ...PANE.props, title: 'イラスト作成' } }
   const ui = await $.ui.mount({ ...pane, surface: 'vscode' })
@@ -532,4 +532,25 @@ test('イラスト作成: 図形のボタンで描ける状態のページを開
   const term = await $.ui.mount({ ...pane, surface: 'terminal' })
   expect((await term.find({ type: 'Text', text: /キャンバス/ }))?.text).toBe('キャンバス: 丸、四角、三角')
   await term.unmount()
+})
+
+test('左上のタブは、表示中以外がボタンになり、押すと閉じて開き直して前面に出す', async ($, on) => {
+  const calls: string[] = []
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('ui.close', (_, e) => {
+    calls.push(`close:${e.id}`)
+
+    return { value: undefined }
+  })
+  on('ui.open', (_, e) => {
+    calls.push(`open:${e.id}`)
+
+    return { value: { isPlaced: true } }
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect((await ui.find({ key: 'pane-tabs' }))?.props).toMatchObject({ flexWrap: 'wrap' })
+  expect((await ui.find({ key: 'pane-tab:worktree-overview' }))?.type).toBe('Box')
+  await ui.press({ key: 'pane-tab:illustration' })
+  expect(calls).toEqual(['close:illustration', 'open:illustration'])
+  await ui.unmount()
 })

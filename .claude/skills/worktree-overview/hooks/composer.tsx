@@ -2,26 +2,28 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Change, Group, History, Mode, Phrase } from '../types'
-import { DEFAULT_GROUPS } from './defaults'
+import { DEFAULT_GROUPS } from './composer-defaults'
 
-const PANE = 'text-composer'
-const TITLE = '文作成'
+export const COMPOSER_PANE = 'text-composer'
+export const COMPOSER_TITLE = '文作成'
 // 設定した文は $.store に残し、次のセッションや他のセッションでも使う
-const GROUPS_KEY = 'groups'
+const GROUPS_KEY = 'composerGroups'
+// 文作成が単独のプラグインだったときの保存ファイルの名前の先頭
+const OLD_STORE_PREFIX = 'text-composer_skills-dir-'
 // Undo と Redo のボタンの文字。後ろの \uFE0E は、絵文字ではなく文字の形で描かせる指定
 const UNDO_MARK = '\u21A9\uFE0E'
 const REDO_MARK = '\u21AA\uFE0E'
 // Undo で戻せる回数
 const HISTORY_LIMIT = 10
 
-const groups = atom({ plugin: 'text-composer', key: 'groups' } as const, [], { shape: 'groups-1' })
-const mode = atom({ plugin: 'text-composer', key: 'mode' } as const, 'compose')
-const editing = atom({ plugin: 'text-composer', key: 'editing' } as const, null, { shape: 'editing-2' })
-const adding = atom({ plugin: 'text-composer', key: 'adding' } as const, { groupId: null, rev: 0, error: null }, { shape: 'adding-1' })
-const deleting = atom({ plugin: 'text-composer', key: 'deleting' } as const, false)
-const history = atom({ plugin: 'text-composer', key: 'history' } as const, { undo: [], redo: [] }, { shape: 'history-1' })
-const picked = atom({ plugin: 'text-composer', key: 'picked' } as const, [])
-const notice = atom({ plugin: 'text-composer', key: 'notice' } as const, null, { shape: 'notice-1' })
+const groups = atom({ plugin: 'worktree-overview', key: 'composerGroups' } as const, [], { shape: 'groups-1' })
+const mode = atom({ plugin: 'worktree-overview', key: 'composerMode' } as const, 'compose')
+const editing = atom({ plugin: 'worktree-overview', key: 'composerEditing' } as const, null, { shape: 'editing-2' })
+const adding = atom({ plugin: 'worktree-overview', key: 'composerAdding' } as const, { groupId: null, rev: 0, error: null }, { shape: 'adding-1' })
+const deleting = atom({ plugin: 'worktree-overview', key: 'composerDeleting' } as const, false)
+const history = atom({ plugin: 'worktree-overview', key: 'composerHistory' } as const, { undo: [], redo: [] }, { shape: 'history-1' })
+const picked = atom({ plugin: 'worktree-overview', key: 'composerPicked' } as const, [])
+const notice = atom({ plugin: 'worktree-overview', key: 'composerNotice' } as const, null, { shape: 'notice-1' })
 
 const MODES: { mode: Mode; label: string }[] = [
   { mode: 'compose', label: '作成' },
@@ -75,13 +77,32 @@ const isGroup = (one: unknown): one is Group => {
   return typeof g?.id === 'string' && typeof g.label === 'string' && Array.isArray(g.phrases) && g.phrases.every(isPhrase)
 }
 
+// 文作成が単独のプラグインだったときに保存した文。$.store はプラグインごとに分かれているので、ファイルから読む。
+// 無ければ undefined を返す。あるのに読めないときは、初期値で始めてしまわないように例外のまま止める
+async function readOldGroups($: EngineInterface): Promise<unknown> {
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  const dir = `${home}/.claude/plugins/store`
+  if (!home || !(await $.fs.exists(dir))) {
+    return undefined
+  }
+  const [newest] = (await $.fs.list(dir))
+    .filter(f => f.kind === 'file' && f.name.startsWith(OLD_STORE_PREFIX) && f.name.endsWith('.json'))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+  return newest && (JSON.parse(await $.fs.read(`${dir}/${newest.name}`)) as { groups?: unknown }).groups
+}
+
 // 他のセッションが更新した分も拾うため、表示を切り替えるたびに読み直す
 async function loadGroups($: EngineInterface): Promise<Group[]> {
-  const stored = await $.store.get(GROUPS_KEY)
+  const saved = await $.store.get(GROUPS_KEY)
+  const stored = saved === undefined ? await readOldGroups($) : saved
   const list = stored === undefined ? DEFAULT_GROUPS : stored
   // 読めない記録を初期値で上書きして、設定した文を消してしまわないように止める
   if (!Array.isArray(list) || !list.every(isGroup)) {
     throw new Error('保存した文を読み込めませんでした')
+  }
+  if (saved === undefined && stored !== undefined) {
+    await $.store.set(GROUPS_KEY, list)
   }
   await update($, groups, () => list)
 
@@ -327,23 +348,22 @@ async function transfer($: EngineInterface) {
   }
 }
 
-export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'compose', description: '文作成のパネルを開く' })
-    await attempt($, async () => void (await loadGroups($)))
-    void $.ui.open({ id: PANE, title: TITLE })
+// セッションの開始時に呼ぶ
+export async function startComposer($: EngineInterface) {
+  await $.command.register({ name: 'compose', description: '文作成のパネルを開く' })
+  await attempt($, async () => void (await loadGroups($)))
+  void $.ui.open({ id: COMPOSER_PANE, title: COMPOSER_TITLE })
+}
 
-    return next(e)
-  })
-
+export const registerComposer = (on: Parameters<Register>[0]) => {
   on('command.run', { command: 'compose' }, async $ => {
     await attempt($, async () => void (await loadGroups($)))
-    await $.ui.open({ id: PANE, title: TITLE })
+    await $.ui.open({ id: COMPOSER_PANE, title: COMPOSER_TITLE })
 
     return { text: '文作成を開きました。' }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane', requestId: COMPOSER_PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
     const { Box, Button, Input, Markdown, Text } = ui
     const list = await read($, groups)
@@ -785,6 +805,11 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" rowGap={rowGap} minHeight={e.props.scroll.bodyRows}>
+        {/* ヘッダーのタブは VS Code 側が右半分に置き、幅が狭いと隠れる。位置を変えられないので、本文の左上にも並べる */}
+        <Box key="pane-tabs" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={0}>
+          {await $.ui.render({ plugin: 'worktree-overview', component: 'paneTabs', props: { current: COMPOSER_PANE } })}
+        </Box>
+
         {/* 幅が足りないときは、入らない分を次の行に送る */}
         <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" alignItems="center" columnGap={1} rowGap={rowGap} flexShrink={0}>
           <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="sm">
