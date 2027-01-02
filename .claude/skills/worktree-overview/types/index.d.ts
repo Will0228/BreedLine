@@ -44,6 +44,19 @@ export type DiffSummary = { text: string; isError: boolean; isBusy: boolean; dif
 // Unity ランチャーの状態表示
 export type LauncherStatus = { text: string; isError: boolean; isBusy: boolean }
 
+// イラスト作成のキャンバスに載せられる図形
+export type IllustrationShape = 'circle' | 'square' | 'triangle'
+
+// キャンバスに載せた図形。x, y は図形の中心、w, h は回転する前の幅と高さ、
+// angle は中心を軸にした時計回りの角度（0 以上 360 未満）
+export type IllustrationItem = { id: number; shape: IllustrationShape; x: number; y: number; w: number; h: number; angle: number }
+
+// VS Code のキャンバスに出している内容と、それを反映した時刻（ミリ秒）
+export type IllustrationShown = { items: IllustrationItem[]; at: number }
+
+// 図形を描くブラウザのページの状態。text は open なら URL、error なら理由
+export type IllustrationEditor = { status: 'closed' | 'open' | 'error'; text: string }
+
 declare module 'claude-code' {
   interface PluginState {
     // views はワークツリーのパスごとに選んだ項目（未選択は 'all'）
@@ -65,6 +78,10 @@ declare module 'claude-code' {
       // 一覧を自動で更新する間隔（ミリ秒）。0 は自動更新しない
       refreshMs: number
       launcherStatus: Shaped<LauncherStatus>
+      // イラスト作成のキャンバスに載せた図形（載せた順）
+      illustrationItems: IllustrationItem[]
+      illustrationShown: IllustrationShown
+      illustrationEditor: IllustrationEditor
     }
   }
 }
