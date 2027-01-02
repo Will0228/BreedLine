@@ -476,12 +476,12 @@ test('イラスト作成: 図形のボタンで描ける状態のページを開
   say('{"op": {"type": "add", "shape": "circle", "x": 62, "y": 62, "w": 84, "h": 40}}\n')
   say('{"op": {"type": "add", "shape": "square", "x": 186, "y": 62, "w": 80, "h": 80}}\n')
   say('{"op": {"type": "add", "shape": "triangle", "x": 700')
-  say('.4, "y": 400, "w": 101, "h": 50}}\n{"op": {"type": "move", "id": 1, "x": 900, "y": -50}}\n')
+  say('.4, "y": 400, "w": 101, "h": 50}}\n{"op": {"type": "update", "id": 1, "x": 900, "y": -50, "w": 84, "h": 40, "angle": -270}}\n')
   await settle()
   expect(sent.at(-1)?.canvas?.items).toEqual([
-    { id: 1, shape: 'circle', x: 900, y: 22, w: 84, h: 40 },
-    { id: 2, shape: 'square', x: 186, y: 62, w: 80, h: 80 },
-    { id: 3, shape: 'triangle', x: 700.5, y: 400, w: 101, h: 50 },
+    { id: 1, shape: 'circle', x: 900, y: 44, w: 84, h: 40, angle: 90 },
+    { id: 2, shape: 'square', x: 186, y: 62, w: 80, h: 80, angle: 0 },
+    { id: 3, shape: 'triangle', x: 700.4, y: 400, w: 101, h: 50, angle: 0 },
   ])
   expect(await source()).not.toContain('<path')
   // 反映のボタンはページ側にだけある
@@ -489,26 +489,26 @@ test('イラスト作成: 図形のボタンで描ける状態のページを開
   const shownBefore = sent.at(-1)?.canvas?.shownAt ?? 0
   say('{"op": {"type": "publish"}}\n')
   await settle()
-  expect(await source()).toContain('translate(700.5 400)"><path d="M0 -25L50.5 25H-50.5Z"')
+  expect(await source()).toContain('translate(700.4 400) rotate(0)"><path d="M0 -25L50.5 25H-50.5Z"')
   // ページには反映した時刻を返す
   expect(sent.at(-1)?.canvas?.shownAt).toBeGreaterThan(shownBefore)
-  expect(await source()).toContain('translate(900 22)"><ellipse rx="42" ry="20"')
+  expect(await source()).toContain('translate(900 44) rotate(90)"><ellipse rx="42" ry="20"')
   expect(sent.at(-1)?.canvas?.items.length).toBe(3)
 
   // 形の合わない操作は無視する
   const before = await source()
-  say('{"op": {"type": "add", "shape": "<script>", "x": 1, "y": 1}}\n{"op": {"type": "add", "shape": "circle", "x": 1, "y": 1}}\n{"op": null}\n{"op": {"type": "move", "id": 1, "x": "1", "y": 1}}\n')
+  say('{"op": {"type": "add", "shape": "<script>", "x": 1, "y": 1}}\n{"op": {"type": "add", "shape": "circle", "x": 1, "y": 1}}\n{"op": null}\n{"op": {"type": "update", "id": 1, "x": "1", "y": 1, "w": 9, "h": 9, "angle": 0}}\n{"op": {"type": "update", "id": 1, "x": 1, "y": 1, "w": 9, "h": 9}}\n')
   await settle()
   say('{"op": {"type": "publish"}}\n')
   await settle()
   expect(await source()).toBe(before)
 
   // ボタンを押さなくても、5 分たつと反映する
-  say('{"op": {"type": "move", "id": 2, "x": 500, "y": 500}}\n')
+  say('{"op": {"type": "update", "id": 2, "x": 500, "y": 500, "w": 120, "h": 60, "angle": 30}}\n')
   await settle()
   expect(await source()).toBe(before)
   await clock.advance(5 * 60_000)
-  expect(await source()).toContain('translate(500 500)"><rect')
+  expect(await source()).toContain('translate(500 500) rotate(30)"><rect x="-60" y="-30" width="120" height="60"')
   const after = await source()
 
   // 開いている間は、子プロセスを増やさずにブラウザだけ開き直す

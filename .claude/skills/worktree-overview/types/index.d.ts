@@ -47,8 +47,9 @@ export type LauncherStatus = { text: string; isError: boolean; isBusy: boolean }
 // イラスト作成のキャンバスに載せられる図形
 export type IllustrationShape = 'circle' | 'square' | 'triangle'
 
-// キャンバスに載せた図形。x, y は図形の中心、w, h は幅と高さ
-export type IllustrationItem = { id: number; shape: IllustrationShape; x: number; y: number; w: number; h: number }
+// キャンバスに載せた図形。x, y は図形の中心、w, h は回転する前の幅と高さ、
+// angle は中心を軸にした時計回りの角度（0 以上 360 未満）
+export type IllustrationItem = { id: number; shape: IllustrationShape; x: number; y: number; w: number; h: number; angle: number }
 
 // VS Code のキャンバスに出している内容と、それを反映した時刻（ミリ秒）
 export type IllustrationShown = { items: IllustrationItem[]; at: number }

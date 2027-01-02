@@ -18,7 +18,7 @@ const HEIGHT = 660
 const EDGE = 2
 // 図形の幅と高さの下限。ページでは、これより短いドラッグは描かなかったことにする
 const MIN_SIZE = 8
-// 大きさを持たない、以前の版で載せた図形の大きさ
+// 大きさを記録していない、以前の版で載せた図形の大きさ
 const OLD_SIZE = 84
 // ブラウザでの配置を、パネルのキャンバスに自動で反映する間隔
 export const PUBLISH_MS = 5 * 60_000
@@ -46,38 +46,52 @@ const markupOf = ({ shape, w, h }: IllustrationItem) => {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
-// 大きさと位置を、キャンバスに収まる値にする
-const fit = (item: IllustrationItem): IllustrationItem => {
-  const w = clamp(Math.round(item.w), MIN_SIZE, WIDTH - EDGE * 2)
-  const h = clamp(Math.round(item.h), MIN_SIZE, HEIGHT - EDGE * 2)
-  // 中心は、大きさが奇数でも端がずれないように 0.5 刻みにする
-  const x = clamp(Math.round(item.x * 2) / 2, EDGE + w / 2, WIDTH - EDGE - w / 2)
-  const y = clamp(Math.round(item.y * 2) / 2, EDGE + h / 2, HEIGHT - EDGE - h / 2)
+const round = (value: number) => Math.round(value * 100) / 100
 
-  return { ...item, x, y, w, h }
+// 大きさ・角度・位置を整え、回転した図形を囲む範囲がキャンバスに収まるようにする（canvas/index.html にも同じ計算がある）
+const fit = (item: IllustrationItem): IllustrationItem => {
+  const w = round(clamp(item.w, MIN_SIZE, WIDTH - EDGE * 2))
+  const h = round(clamp(item.h, MIN_SIZE, WIDTH - EDGE * 2))
+  const angle = round(((item.angle % 360) + 360) % 360)
+  const cos = Math.abs(Math.cos((angle * Math.PI) / 180))
+  const sin = Math.abs(Math.sin((angle * Math.PI) / 180))
+  // 収まりきらない大きさなら中央に置く
+  const center = (value: number, size: number, max: number) =>
+    round(size > max - EDGE * 2 ? max / 2 : clamp(value, EDGE + size / 2, max - EDGE - size / 2))
+
+  return {
+    ...item,
+    x: center(item.x, w * cos + h * sin, WIDTH),
+    y: center(item.y, w * sin + h * cos, HEIGHT),
+    w,
+    h,
+    angle,
+  }
 }
 
 const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 
 // ページから届いた操作を一覧に当てはめる。形の合わないものは無視する
 const applyOp = (now: readonly IllustrationItem[], op: unknown): IllustrationItem[] => {
-  const { type, id, shape, x, y, w, h } = (op ?? {}) as Record<string, unknown>
-  if (!isNumber(x) || !isNumber(y)) {
+  const { type, id, shape, x, y, w, h, angle } = (op ?? {}) as Record<string, unknown>
+  if (!isNumber(x) || !isNumber(y) || !isNumber(w) || !isNumber(h)) {
     return [...now]
   }
   const tool = TOOLS.find(t => t.shape === shape)
-  if (type === 'add' && tool && isNumber(w) && isNumber(h)) {
-    return [...now, fit({ id: Math.max(0, ...now.map(item => item.id)) + 1, shape: tool.shape, x, y, w, h })]
+  if (type === 'add' && tool) {
+    return [...now, fit({ id: Math.max(0, ...now.map(item => item.id)) + 1, shape: tool.shape, x, y, w, h, angle: 0 })]
   }
 
-  return now.map(item => (type === 'move' && item.id === id ? fit({ ...item, x, y }) : item))
+  return now.map(item =>
+    type === 'update' && item.id === id && isNumber(angle) ? fit({ ...item, x, y, w, h, angle }) : item,
+  )
 }
 
 const canvasSvg = (placed: readonly IllustrationItem[]) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">` +
   `<rect x="1" y="1" width="${WIDTH - 2}" height="${HEIGHT - 2}" fill="#ffffff" stroke="#757575" stroke-width="2"/>` +
   `<g fill="#eeeeee" stroke="#595959" stroke-width="2">` +
-  placed.map(item => `<g transform="translate(${item.x} ${item.y})">${markupOf(item)}</g>`).join('') +
+  placed.map(item => `<g transform="translate(${item.x} ${item.y}) rotate(${item.angle})">${markupOf(item)}</g>`).join('') +
   '</g></svg>'
 
 const describe = (placed: readonly IllustrationItem[]) =>
@@ -189,11 +203,11 @@ const openEditor = async ($: EngineInterface, shape?: IllustrationShape) => {
 export async function resumeIllustration($: EngineInterface) {
   // 開いていたページは、子プロセスごと止まっている
   await update($, editor, () => CLOSED)
-  // 以前の版で載せた図形には大きさが無い
-  const withSize = (now: readonly IllustrationItem[]) =>
-    now.map(item => ({ ...item, w: item.w ?? OLD_SIZE, h: item.h ?? OLD_SIZE }))
-  await update($, items, withSize)
-  await update($, shown, now => ({ ...now, items: withSize(now.items) }))
+  // 以前の版で載せた図形には、大きさや角度が無い
+  const complete = (now: readonly IllustrationItem[]) =>
+    now.map(item => ({ ...item, w: item.w ?? OLD_SIZE, h: item.h ?? OLD_SIZE, angle: item.angle ?? 0 }))
+  await update($, items, complete)
+  await update($, shown, now => ({ ...now, items: complete(now.items) }))
 }
 
 export const registerIllustration = (on: Parameters<Register>[0]) => {

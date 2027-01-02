@@ -21,7 +21,10 @@
   #canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
   .shape { fill: #eee; stroke: #595959; stroke-width: 2; }
   #canvas .shape { cursor: grab; }
-  body.moving #canvas, body.moving #canvas .shape { cursor: grabbing; }
+  #canvas.busy * { cursor: inherit !important; }
+  #frame { fill: none; stroke: #fbbc04; stroke-width: 2; pointer-events: none; }
+  #frame .handle { fill: #fbbc04; stroke: #7a5b00; stroke-width: 1; pointer-events: all; }
+  #frame .mark { stroke: #3c2d00; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   body.drawing #canvas, body.drawing #canvas .shape { cursor: crosshair; }
   body.offline #board { opacity: .5; pointer-events: none; }
   #status { margin: 0; }
@@ -41,23 +44,32 @@
 <script>
 const byId = id => document.getElementById(id)
 const canvas = byId('canvas')
-const GUIDE = '上の図形をクリックして選び、キャンバスの上で押したまま動かすと、その大きさで描けます。Shift キーを押しながら動かすと縦横が同じ大きさになります（Esc で取り消し）。描いた図形は、図形を選んでいないときに押したまま動かすと移動できます。VS Code には、右の「表示を更新」を押すか 5 分ごとに反映されます。'
+const GUIDE = '描く: 上の図形をクリックして選び、キャンバスの上で押したまま動かします（Shift で縦横が同じ大きさ）。直す: 図形をクリックすると黄色の枠が出ます。四角のつまみで大きさ（角は Shift で縦横比を固定）、上の回転マークで向き（Shift で 15 度ずつ）、図形そのもので位置を変えられます。Esc で取り消し。VS Code には、右の「表示を更新」を押すか 5 分ごとに反映されます。'
+// キャンバスの周りの余白。端にある図形のつまみも見えて押せるようにする
+const MARGIN = 48
+// 押したままこれだけ動くまでは、クリックとみなして図形を動かさない
+const MOVE_START = 3
+// 大きさを変えるつまみの位置。[-1, -1] が左上、[1, 0] が右の中央
+const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]]
 
 // プラグインから届く { width, height, edge, minSize, tools, items, shownAt }
 let state = null
 // 選択中の図形の種類。null なら、置いた図形を動かせる状態
 let tool = null
-// 押している間の操作。
-// 描画: { kind: 'draw', from, to, isSquare }、移動: { kind: 'move', item, from, to }（from, to はキャンバスの座標）
+// 枠を出している図形の id
+let selectedId = null
+// 押している間の操作。from, to はキャンバスの座標
+// 描画: { kind: 'draw', from, to, isShift }
+// 置いた図形の変更: { kind: 'move' | 'resize' | 'rotate', item, from, to, isShift }。resize は押したつまみの handle も持つ
 let drag = null
 // 描き終えて、プラグインから新しい一覧が届くのを待っている図形
 let pending = null
 
-const draw = ({ id, shape, x, y, w, h }) => {
+const draw = ({ id, shape, x, y, w, h, angle = 0 }) => {
   const values = { w, h, l: -w / 2, t: -h / 2, r: w / 2, b: h / 2 }
   const markup = state.tools.find(one => one.shape === shape).markup.replace(/\{(\w)\}/g, (_, key) => values[key])
 
-  return `<g class="shape" data-id="${id ?? ''}" transform="translate(${x} ${y})">${markup}</g>`
+  return `<g class="shape" data-id="${id ?? ''}" transform="translate(${x} ${y}) rotate(${angle})">${markup}</g>`
 }
 
 // 画面上の位置を、キャンバスの座標にする
@@ -68,14 +80,14 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 const clampCenter = (value, size, max) => clamp(value, state.edge + size / 2, max - state.edge - size / 2)
 
 // 押し始めた角と今の位置から、描く図形を決める。動かした距離が短すぎれば null
-const drawnItem = ({ from, to, isSquare }) => {
+const drawnItem = ({ from, to, isShift }) => {
   const { width, height, edge, minSize } = state
   const x0 = clamp(from.x, edge, width - edge)
   const y0 = clamp(from.y, edge, height - edge)
   let dx = clamp(to.x, edge, width - edge) - x0
   let dy = clamp(to.y, edge, height - edge) - y0
   if (Math.max(Math.abs(dx), Math.abs(dy)) < minSize) return null
-  if (isSquare) {
+  if (isShift) {
     // 長いほうに合わせる。キャンバスの端に当たったら、そこで両方とも止める
     const roomX = dx < 0 ? x0 - edge : width - edge - x0
     const roomY = dy < 0 ? y0 - edge : height - edge - y0
@@ -89,30 +101,139 @@ const drawnItem = ({ from, to, isSquare }) => {
   return { shape: tool, x: clampCenter(x0 + dx / 2, w, width), y: clampCenter(y0 + dy / 2, h, height), w, h }
 }
 
-const movedItem = ({ item, from, to }) => ({
-  ...item,
-  x: clampCenter(item.x + to.x - from.x, item.w, state.width),
-  y: clampCenter(item.y + to.y - from.y, item.h, state.height),
-})
+const rotated = ({ x, y }, degrees) => {
+  const cos = Math.cos((degrees * Math.PI) / 180)
+  const sin = Math.sin((degrees * Math.PI) / 180)
+
+  return { x: x * cos - y * sin, y: x * sin + y * cos }
+}
+
+// 回転した図形を囲む範囲の大きさ
+const boundsOf = ({ w, h, angle }) => {
+  const cos = Math.abs(Math.cos((angle * Math.PI) / 180))
+  const sin = Math.abs(Math.sin((angle * Math.PI) / 180))
+
+  return { w: w * cos + h * sin, h: w * sin + h * cos }
+}
+
+// 図形をキャンバスに収まる位置へ寄せる。収まりきらない大きさなら中央に置く（プラグインの fit と同じ）
+const fit = item => {
+  const bounds = boundsOf(item)
+  const center = (value, size, max) => (size > max - state.edge * 2 ? max / 2 : clampCenter(value, size, max))
+
+  return { ...item, x: center(item.x, bounds.w, state.width), y: center(item.y, bounds.h, state.height) }
+}
+const isFitting = item => {
+  const at = fit(item)
+
+  return Math.abs(at.x - item.x) < 0.05 && Math.abs(at.y - item.y) < 0.05
+}
+
+const resizedItem = ({ item, handle: [hx, hy], from, to, isShift }) => {
+  // 反対側の端を動かさずに、幅と高さを変える
+  const sized = (w, h) => {
+    const shift = rotated({ x: (hx * (w - item.w)) / 2, y: (hy * (h - item.h)) / 2 }, item.angle)
+
+    return { ...item, w, h, x: item.x + shift.x, y: item.y + shift.y }
+  }
+  // つまみの行き先をキャンバスの中に留めてから、図形の向きに合わせた移動量にする
+  const grip = rotated({ x: (hx * item.w) / 2, y: (hy * item.h) / 2 }, item.angle)
+  const start = { x: item.x + grip.x, y: item.y + grip.y }
+  const { width, height, edge, minSize } = state
+  const delta = rotated({
+    x: clamp(start.x + to.x - from.x, edge, width - edge) - start.x,
+    y: clamp(start.y + to.y - from.y, edge, height - edge) - start.y,
+  }, -item.angle)
+  let w = Math.max(minSize, item.w + hx * delta.x)
+  let h = Math.max(minSize, item.h + hy * delta.y)
+  if (isShift && hx !== 0 && hy !== 0) {
+    const scale = Math.max(w / item.w, h / item.h, minSize / item.w, minSize / item.h)
+    w = item.w * scale
+    h = item.h * scale
+  }
+  if (isFitting(sized(w, h)) || !isFitting(item)) return fit(sized(w, h))
+
+  // 他の角がはみ出すときは、収まるぎりぎりの大きさで止める
+  const between = rate => sized(item.w + (w - item.w) * rate, item.h + (h - item.h) * rate)
+  let low = 0
+  let high = 1
+  for (let i = 0; i < 20; i++) {
+    const middle = (low + high) / 2
+    if (isFitting(between(middle))) low = middle
+    else high = middle
+  }
+
+  return fit(between(low))
+}
+
+const rotatedItem = ({ item, from, to, isShift }) => {
+  const directionOf = point => (Math.atan2(point.y - item.y, point.x - item.x) * 180) / Math.PI
+  const raw = item.angle + directionOf(to) - directionOf(from)
+  const angle = isShift ? Math.round(raw / 15) * 15 : raw
+
+  return fit({ ...item, angle: ((angle % 360) + 360) % 360 })
+}
+
+// 押している間の、変更後の図形。まだ動かしていなければ元のまま
+const editedItem = now => {
+  const { kind, item, from, to, hasMoved } = now
+  if (!hasMoved) return item
+  if (kind === 'resize') return resizedItem(now)
+  if (kind === 'rotate') return rotatedItem(now)
+
+  return fit({ ...item, x: item.x + to.x - from.x, y: item.y + to.y - from.y })
+}
+
+// つまみの向きに合う、矢印のカーソル
+const cursorOf = ([hx, hy], angle) => {
+  const direction = (Math.atan2(hy, hx) * 180) / Math.PI + angle
+
+  return ['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'][((Math.round(direction / 45) % 4) + 4) % 4]
+}
+
+// 選択中の図形を囲む黄色の枠と、大きさを変えるつまみ、回転マーク
+const drawFrame = ({ x, y, w, h, angle }) => {
+  // 小さな図形では、つまみを外側へずらして図形そのものも押せるようにする
+  const gripX = Math.max(w / 2, 14)
+  const gripY = Math.max(h / 2, 14)
+  const handles = HANDLES
+    // 短い辺では、中央のつまみが角のつまみと重なるので出さない
+    .map((handle, i) => ({ handle, i }))
+    .filter(({ handle: [hx, hy] }) => (hx !== 0 || w >= 36) && (hy !== 0 || h >= 36))
+    .map(({ handle, i }) =>
+      `<rect class="handle" data-handle="${i}" x="${handle[0] * gripX - 5}" y="${handle[1] * gripY - 5}" width="10" height="10" style="cursor: ${cursorOf(handle, angle)}"/>`)
+
+  return `<g id="frame" transform="translate(${x} ${y}) rotate(${angle})">` +
+    `<rect x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}"/>` +
+    `<path d="M0 ${-h / 2}V${-gripY - 20}"/>${handles.join('')}` +
+    `<g transform="translate(0 ${-gripY - 30})"><circle class="handle" data-handle="rotate" r="11" style="cursor: grab"/>` +
+    '<path class="mark" d="M4.2 -3.6A5.5 5.5 0 1 0 5.5 1M4.8 -7V-3.2H1"/></g></g>'
+}
 
 const render = () => {
   byId('published').textContent = state.shownAt ? `最終反映 ${new Date(state.shownAt).toLocaleTimeString('ja-JP')}` : ''
   document.body.classList.toggle('drawing', tool !== null)
-  document.body.classList.toggle('moving', drag?.kind === 'move')
   for (const button of byId('tools').children) {
     button.setAttribute('aria-pressed', String(button.dataset.shape === tool))
   }
-  const shapes = state.items.map(item => (drag?.kind === 'move' && drag.item.id === item.id ? movedItem(drag) : item))
+  const edited = drag && drag.kind !== 'draw' ? editedItem(drag) : null
+  const shapes = state.items.map(item => (edited?.id === item.id ? edited : item))
+  const selected = shapes.find(item => item.id === selectedId)
   const drawing = drag?.kind === 'draw' ? drawnItem(drag) : null
-  canvas.setAttribute('viewBox', `0 0 ${state.width} ${state.height}`)
+  canvas.setAttribute('viewBox', `${-MARGIN} ${-MARGIN} ${state.width + MARGIN * 2} ${state.height + MARGIN * 2}`)
+  // 押している間は、つまみから外れてもカーソルを変えない
+  canvas.classList.toggle('busy', edited !== null)
+  canvas.style.cursor = !edited ? '' : drag.kind === 'resize' ? cursorOf(drag.handle, edited.angle) : 'grabbing'
   canvas.innerHTML =
     `<rect width="${state.width}" height="${state.height}" fill="#fff"/>` +
-    [...shapes, pending, drawing].filter(Boolean).map(draw).join('')
+    [...shapes, pending, drawing].filter(Boolean).map(draw).join('') +
+    (selected ? drawFrame(selected) : '')
 }
 
 const selectTool = shape => {
   tool = shape
   drag = null
+  selectedId = null
   render()
 }
 
@@ -133,12 +254,19 @@ canvas.onpointerdown = event => {
   if (tool !== null) {
     // 描画中は、置いてある図形の上からでも描き始められる
     if (!isInside(point)) return
-    drag = { ...common, kind: 'draw', isSquare: event.shiftKey }
+    drag = { ...common, kind: 'draw', isShift: event.shiftKey }
   } else {
-    const id = event.target.closest('.shape')?.dataset.id
+    const { handle } = event.target.dataset
+    const id = handle ? String(selectedId) : event.target.closest('.shape')?.dataset.id
     const item = id && state.items.find(one => String(one.id) === id)
-    if (!item) return
-    drag = { ...common, kind: 'move', item }
+    // 何もない場所を押したら、選択をやめる
+    selectedId = item ? item.id : null
+    if (!item) {
+      render()
+      return
+    }
+    const kind = !handle ? 'move' : handle === 'rotate' ? 'rotate' : 'resize'
+    drag = { ...common, kind, item, handle: HANDLES[handle], isShift: event.shiftKey, hasMoved: false }
   }
   // タッチでは押した要素が描き直しで消えてもよいように、捕捉を外す
   if (event.target.hasPointerCapture(event.pointerId)) event.target.releasePointerCapture(event.pointerId)
@@ -148,7 +276,9 @@ canvas.onpointerdown = event => {
 const move = event => {
   if (!drag || event.pointerId !== drag.pointerId) return
   drag.to = toCanvas(event)
-  drag.isSquare = event.shiftKey
+  drag.isShift = event.shiftKey
+  const distance = Math.hypot(drag.to.x - drag.from.x, drag.to.y - drag.from.y)
+  drag.hasMoved ||= distance >= (drag.kind === 'move' ? MOVE_START : 0.5)
   render()
 }
 
@@ -158,12 +288,12 @@ const finish = event => {
   move(event)
   const done = drag
   drag = null
-  if (done.kind === 'move') {
-    const { id, x, y } = movedItem(done)
-    const item = state.items.find(one => one.id === id)
-    if (item && (item.x !== x || item.y !== y)) {
-      Object.assign(item, { x, y })
-      send({ type: 'move', id, x, y })
+  if (done.kind !== 'draw') {
+    const item = state.items.find(one => one.id === done.item.id)
+    if (item && done.hasMoved) {
+      const { id, x, y, w, h, angle } = editedItem(done)
+      Object.assign(item, { x, y, w, h, angle })
+      send({ type: 'update', id, x, y, w, h, angle })
     }
   } else {
     // 押しただけのときは何も描かず、選択したままにする
@@ -183,13 +313,13 @@ const cancel = event => {
   render()
 }
 
-// マウスを止めたまま Shift を押したり離したりしたときも、すぐに形を変える
+// マウスを止めたまま Shift を押したり離したりしたときも、すぐに反映する
 const onKey = event => {
-  if (event.key === 'Shift' && drag?.kind === 'draw') {
-    drag.isSquare = event.type === 'keydown'
+  if (event.key === 'Shift' && drag) {
+    drag.isShift = event.type === 'keydown'
     render()
   } else if (event.key === 'Escape' && event.type === 'keydown' && state) {
-    // 操作の途中ならそれだけをやめ、そうでなければ図形の選択をやめる
+    // 操作の途中ならそれだけをやめ、そうでなければ選択をやめる
     if (drag) {
       drag = null
       render()
@@ -224,8 +354,12 @@ events.onmessage = event => {
   const next = JSON.parse(event.data)
   if (!next) return
   const isFirst = !state
+  // 描いた図形が届いたら、続けて直せるように選択しておく
+  if (pending && next.items.length > state.items.length) {
+    pending = null
+    if (tool === null && selectedId === null && !drag) selectedId = next.items.at(-1).id
+  }
   state = next
-  pending = null
   setOnline(true)
   if (isFirst) {
     renderTools()
