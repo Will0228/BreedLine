@@ -1,10 +1,10 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { Group } from '../types'
 
 const PANE = {
-  plugin: 'text-composer',
+  plugin: 'worktree-overview',
   component: 'Pane',
   requestId: 'text-composer',
   props: {
@@ -26,11 +26,18 @@ const GROUPS: Group[] = [
   { id: 'g2', label: '確認', phrases: [C] },
 ]
 
-const stand = (on: On, stored: unknown) => {
+const stand = (on: On, stored: unknown, env: Record<string, string> = {}) => {
   on('command.register', () => ({ value: { command: 'compose' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  const store = new Map<string, unknown>(stored === undefined ? [] : [['groups', stored]])
+  // 同じプラグインのワークツリー一覧とイラスト作成が、セッションの開始時に使う分
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('session.id', () => ({ value: 'self' }))
+  on('store.keys', () => ({ value: [] }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  mock.env(on, env)
+  const store = new Map<string, unknown>(stored === undefined ? [] : [['composerGroups', stored]])
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => {
     store.set(e.key, e.value)
@@ -38,7 +45,7 @@ const stand = (on: On, stored: unknown) => {
     return { value: undefined }
   })
 
-  return { store, all: () => (store.get('groups') as Group[]).flatMap(g => g.phrases) }
+  return { store, all: () => (store.get('composerGroups') as Group[]).flatMap(g => g.phrases) }
 }
 
 const START = { cwd: '/', surface: 'vscode', isInteractive: true } as const
@@ -183,7 +190,7 @@ for (const surface of SURFACES) {
     await ui.input({ key: 'new-text:1', text: '1 行目\n2 行目', kind: 'change' })
     await ui.press({ key: 'submit-add' })
     expect(await isOpen()).toBe(false)
-    const saved = store.get('groups') as Group[]
+    const saved = store.get('composerGroups') as Group[]
     expect(saved[0]?.phrases.map(p => p.label)).toEqual(['目的', '制約', '背景'])
     expect(saved[0]?.phrases[2]?.text).toBe('1 行目\n2 行目')
     expect(saved[1]?.phrases).toEqual([C])
@@ -198,7 +205,7 @@ for (const surface of SURFACES) {
     expect((await ui.find({ key: 'new-label:3' }))?.props.value).toBe('')
     // Enter でも追加できる
     await ui.input({ key: 'new-label:3', text: '確認2' })
-    expect((store.get('groups') as Group[])[1]?.phrases.map(p => p.label)).toEqual(['未設定', '確認2'])
+    expect((store.get('composerGroups') as Group[])[1]?.phrases.map(p => p.label)).toEqual(['未設定', '確認2'])
 
     // 画面や項目を切り替えると閉じる
     await ui.press({ key: 'open-add:g1' })
@@ -259,7 +266,7 @@ for (const surface of SURFACES) {
 
     // 大項目は、中のボタンが無くなっても残る
     await remove('c')
-    expect((store.get('groups') as Group[]).map(g => g.id)).toEqual(['g1', 'g2'])
+    expect((store.get('composerGroups') as Group[]).map(g => g.id)).toEqual(['g1', 'g2'])
 
     await flip()
     expect(await crosses()).toBe(0)
@@ -338,13 +345,13 @@ for (const surface of SURFACES) {
 
     // 他のセッションが変えた項目は上書きせず、知らせる
     await ui.press({ key: 'undo' })
-    const other = (store.get('groups') as Group[]).map(g => ({
+    const other = (store.get('composerGroups') as Group[]).map(g => ({
       ...g,
       phrases: g.phrases.map(p => (p.label === '背景' ? { ...p, text: '他のセッション' } : p)),
     }))
-    store.set('groups', other)
+    store.set('composerGroups', other)
     await ui.press({ key: 'undo' })
-    expect(store.get('groups')).toEqual(other)
+    expect(store.get('composerGroups')).toEqual(other)
     expect(await ui.find({ type: 'Text', text: /元に戻せませんでした/ })).toBeDefined()
     // その 1 つ前の変更には進める
     await ui.press({ key: 'undo' })
@@ -486,6 +493,38 @@ test('読めない記録は上書きせず、理由を出す', async ($, on) => 
   const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   await ui.press(mode('edit'))
   expect(await ui.find({ type: 'Text', text: /読み込めませんでした/ })).toBeDefined()
-  expect(store.get('groups')).toEqual(broken)
+  expect(store.get('composerGroups')).toEqual(broken)
   await ui.unmount()
 })
+
+test('左上に、幅が足りなければ折り返すタブを置き、表示中のパネルは文字だけにする', async ($, on) => {
+  stand(on, GROUPS)
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ key: 'pane-tabs' }))?.props).toMatchObject({ flexWrap: 'wrap' })
+    expect((await ui.find({ key: 'pane-tab:text-composer' }))?.type).toBe('Box')
+    await ui.unmount()
+  }
+})
+
+for (const [name, content, shown] of [
+  ['初回に引き継いで保存する', JSON.stringify({ groups: GROUPS }), '目的'],
+  ['読めなければ初期値で始めず、理由を出す', JSON.stringify({ groups: 'broken' }), '保存した文を読み込めませんでした'],
+] as const) {
+  test(`単独のプラグインだったときに保存した文は、${name}`, async ($, on) => {
+    const { store } = stand(on, undefined, { HOME: '/home/me' })
+    const dir = '/home/me/.claude/plugins/store'
+    const file = 'text-composer_skills-dir-abc.json'
+    on('fs.exists', (_, e) => ({ value: e.path === dir }))
+    on('fs.list', (_, e) =>
+      e.path === dir ? { value: [{ name: file, kind: 'file', size: 1, mtimeMs: 1, isLink: false }] } : { deny: 'ENOENT' },
+    )
+    on('fs.read', (_, e) => (e.path === `${dir}/${file}` ? { value: content } : { deny: 'ENOENT' }))
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+    expect(await ui.find({ type: 'Text', text: new RegExp(`^${shown}$`) })).toBeDefined()
+    expect(store.get('composerGroups')).toEqual(shown === '目的' ? GROUPS : undefined)
+    await ui.unmount()
+  })
+}

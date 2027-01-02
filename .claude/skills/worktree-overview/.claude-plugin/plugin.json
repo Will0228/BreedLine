@@ -1,1 +1,1 @@
-{ "name": "worktree-overview", "version": "0.1.0", "description": "全ワークツリーの状態の一覧と、Unity エディタの起動・終了、イラスト作成を行うパネル（試作）", "types": "./types/index.d.ts" }
+{ "name": "worktree-overview", "version": "0.1.0", "description": "全ワークツリーの状態の一覧と、Unity エディタの起動・終了、イラスト作成、登録した文のメッセージ欄への転送を行うパネル（試作）", "types": "./types/index.d.ts" }
