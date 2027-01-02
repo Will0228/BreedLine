@@ -452,7 +452,7 @@ test('イラスト作成: 図形のボタンで描ける状態のページを開
   })
 
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
-  expect(opened).toEqual(['Unity ランチャー', 'ワークツリー一覧', 'イラスト作成'])
+  expect(opened).toEqual(['ワークツリー一覧', 'イラスト作成'])
 
   const pane = { ...PANE, requestId: 'illustration', props: { ...PANE.props, title: 'イラスト作成' } }
   const ui = await $.ui.mount({ ...pane, surface: 'vscode' })

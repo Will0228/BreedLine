@@ -41,9 +41,6 @@ export type UnityAction = { text: string; isError: boolean; isBusy: boolean }
 // 「変更差分を要約させる」ボタンで作った要約
 export type DiffSummary = { text: string; isError: boolean; isBusy: boolean; diffKey?: string }
 
-// Unity ランチャーの状態表示
-export type LauncherStatus = { text: string; isError: boolean; isBusy: boolean }
-
 // イラスト作成のキャンバスに載せられる図形
 export type IllustrationShape = 'circle' | 'square' | 'triangle'
 
@@ -77,7 +74,6 @@ declare module 'claude-code' {
       blink: boolean
       // 一覧を自動で更新する間隔（ミリ秒）。0 は自動更新しない
       refreshMs: number
-      launcherStatus: Shaped<LauncherStatus>
       // イラスト作成のキャンバスに載せた図形（載せた順）
       illustrationItems: IllustrationItem[]
       illustrationShown: IllustrationShown

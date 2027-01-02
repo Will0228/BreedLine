@@ -12,7 +12,6 @@ import type {
   WorktreeRow,
 } from '../types'
 import { ILLUSTRATION_PANE, ILLUSTRATION_TITLE, PUBLISH_MS, publishCanvas, registerIllustration, resumeIllustration } from './illustration'
-import { LAUNCHER_PANE, LAUNCHER_TITLE, registerLauncher } from './launcher'
 
 const PANE = 'worktree-overview'
 const TITLE = 'ワークツリー一覧'
@@ -536,14 +535,10 @@ const describeSynced = (list: ClaudeActivity[] | undefined, now: number) => {
 }
 
 export const register: Register = on => {
-  registerLauncher(on)
   registerIllustration(on)
 
   on('session.start', async ($, e, next) => {
-    // 先に開いて、タブが「Unity ランチャー」「ワークツリー一覧」「イラスト作成」の順に並ぶようにする
-    await $.command.register({ name: 'unity', description: 'Unity ランチャーのパネルを開く' })
-    void $.ui.open({ id: LAUNCHER_PANE, title: LAUNCHER_TITLE })
-
+    // 開いた順にタブが「ワークツリー一覧」「イラスト作成」と並ぶ
     await $.command.register({ name: 'worktrees', description: 'ワークツリー一覧のパネルを開く' })
     void $.ui.open({ id: PANE, title: TITLE })
 
